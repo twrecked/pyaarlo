@@ -1262,3 +1262,84 @@ async def test_v3_child_device_mode_delegation(core_factory, objs):
     assert params == {"mode": "custom", "custom": {"HUB-01": "uuid-home"}}
     assert hub.mode == "Home"
     assert bell.mode == "Home"
+
+
+@pytest.mark.asyncio
+async def test_v3_base_mode_standard_mode_fallback_when_custom_modes_present(core_factory, objs):
+    """Calling base.set_mode with a standard location mode (e.g. armAway, standby)
+    sends a location-wide mode change even if the base has custom modes configured."""
+    from unittest.mock import AsyncMock
+    from pyaarlo.base_station import ArloBaseStation
+    from pyaarlo.constant import MODE_KEY
+    from pyaarlo.location import ArloLocation, CUSTOM_MODE_SENTINEL
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+    core.be.put = AsyncMock(return_value={"revision": 50})
+
+    location = ArloLocation(core, objs, {
+        "locationId": "loc-uuid-1",
+        "locationName": "Home",
+        "gatewayDeviceIds": ["BASE-A", "BASE-B"],
+    }, user=True)
+    location._save_and_do_callbacks(MODE_KEY, CUSTOM_MODE_SENTINEL)
+
+    location._parse_custom_modes({
+        "BASE-A": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-a-home": {"name": "Home"},
+        },
+        "BASE-B": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-b-home": {"name": "Home"},
+        },
+    })
+
+    base_a = ArloBaseStation("Base A", core, objs, {
+        "deviceId": "BASE-A",
+        "deviceName": "Base A",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    base_b = ArloBaseStation("Base B", core, objs, {
+        "deviceId": "BASE-B",
+        "deviceName": "Base B",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    base_a._save_and_do_callbacks(MODE_KEY, "armed")
+    base_b._save_and_do_callbacks(MODE_KEY, "Home")
+
+    objs.locations = [location]
+    objs.base_stations = [base_a, base_b]
+
+    # 1. Base A requests 'armAway' (standard mode): changes entire location to armAway
+    res = await base_a.set_mode("armAway")
+    assert res is True
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "armAway"}
+    assert location.mode == "armAway"
+    assert base_a.mode == "armAway"
+    assert base_b.mode == "armAway"
+
+    # 2. Base B requests 'standby' (standard mode): changes entire location to standby
+    core.be.put.reset_mock()
+    res = await base_b.set_mode("standby")
+    assert res is True
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "standby"}
+    assert location.mode == "standby"
+    assert base_a.mode == "standby"
+    assert base_b.mode == "standby"
+
+    # 3. Base A requests an invalid/unknown custom mode: refused, no PUT sent
+    core.be.put.reset_mock()
+    res = await base_a.set_mode("night_mode")
+    assert res is False
+    assert not core.be.put.called
+    assert location.mode == "standby"
+

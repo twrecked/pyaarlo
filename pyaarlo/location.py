@@ -400,6 +400,34 @@ class ArloLocation(ArloObject):
                 self._update_bases_from_custom_map({device_id: mode_name}, target_device_id=device_id)
                 return True
 
+            # If not a custom mode on this device, check if caller requested a location-wide standard mode
+            std_mode_id = self._name_to_id(id_or_name)
+            if std_mode_id is None and id_or_name.lower() in [m.lower() for m in self.available_modes]:
+                std_mode_id = id_or_name
+            if std_mode_id is None and id_or_name in ("standby", "armHome", "armAway"):
+                std_mode_id = id_or_name
+
+            if std_mode_id is not None and std_mode_id.lower() in ("standby", "armhome", "armaway"):
+                if not force and self.mode.lower() == std_mode_id.lower():
+                    self.debug("no mode change needed")
+                    return True
+
+                params = {"mode": std_mode_id}
+                data = await self._core.be.put(
+                    LOCATION_ACTIVEMODE_PATH_FORMAT.format(self._id) + f"&revision={mode_revision}",
+                    params=params,
+                    headers=self._extra_headers(),
+                )
+                if data is None:
+                    self._core.log.error(f"failed to set standard mode {std_mode_id}.")
+                    return False
+
+                new_revision = data.get("revision", mode_revision)
+                self._save_and_do_callbacks(MODE_KEY, std_mode_id)
+                self._save(MODE_REVISION_KEY, new_revision)
+                self._propagate_mode_to_bases(std_mode_id)
+                return True
+
             # If device has custom modes configured, refuse to borrow another device's mode or fall back
             device_custom_modes = list(self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]))
             if device_custom_modes:
