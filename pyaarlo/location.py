@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from typing import Any
+
 from .constant import (
     AUTOMATION_EXCEPTION_SENSORS,
     MODE_ID_TO_NAME_KEY,
@@ -67,21 +71,49 @@ class ArloLocation(ArloObject):
 
         Returns the UUID string, or None if not found.
         """
-        # Try name -> uuid lookup first
+        # Try exact lookup first
         uuid = self._load([CUSTOM_MODE_UUID_KEY, device_id, mode_name_or_uuid], None)
         if uuid is not None:
             return uuid
-        # Already a UUID? Check it exists in the map
+
+        mode_lower = mode_name_or_uuid.lower()
+        # Case-insensitive name match
         for key, stored_uuid in self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]):
-            if stored_uuid == mode_name_or_uuid:
-                return mode_name_or_uuid
+            mode_name = key.split("/")[-1]
+            if mode_name.lower() == mode_lower:
+                return stored_uuid
+
+        # Direct UUID match in the stored map
+        for key, stored_uuid in self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]):
+            if stored_uuid and str(stored_uuid).lower() == mode_lower:
+                return str(stored_uuid)
+
         return None
 
     def _uuid_to_custom_name(self, device_id, uuid):
         """Resolve a UUID to the custom mode name for a given device_id."""
+        candidates: list[str] = []
         for key, stored_uuid in self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]):
-            if stored_uuid == uuid:
-                return key.split("/")[-1]
+            if stored_uuid and stored_uuid == uuid:
+                candidates.append(key.split("/")[-1])
+
+        # Prefer human-friendly names over __DEFAULT_* sentinels
+        for c in candidates:
+            if not c.startswith("__DEFAULT_"):
+                return c
+
+        if uuid == "armed":
+            return "armed"
+        if uuid == "disarmed":
+            return "disarmed"
+
+        if candidates:
+            first = candidates[0]
+            if first == "__DEFAULT_ARMED__":
+                return "armed"
+            if first == "__DEFAULT_DISARMED__":
+                return "disarmed"
+            return first
         return uuid
 
     def _parse_custom_modes(self, custom_modes_properties):
@@ -89,13 +121,20 @@ class ArloLocation(ArloObject):
         for device_id, modes in custom_modes_properties.items():
             if not isinstance(modes, dict):
                 continue
+            # Clear legacy raw sentinel keys from storage if previously saved
+            self._core.st.unset(self._to_storage_key([CUSTOM_MODE_UUID_KEY, device_id, "__DEFAULT_ARMED__"]))
+            self._core.st.unset(self._to_storage_key([CUSTOM_MODE_UUID_KEY, device_id, "__DEFAULT_DISARMED__"]))
+
             for uuid, mode_data in modes.items():
                 if not isinstance(mode_data, dict):
                     continue
                 name = mode_data.get("name", "")
-                # For modes with empty or sentinel names (e.g. migrated V2 modes like
-                # "armed", "disarmed", "schedule"), use the key itself as the name.
-                if name in ("", "__DEFAULT_DISARMED__"):
+                # Normalize sentinel and default names
+                if name in ("", "__DEFAULT_DISARMED__") or name.lower() == "disarmed" or uuid == "disarmed":
+                    name = "disarmed"
+                elif name in ("__DEFAULT_ARMED__",) or name.lower() == "armed" or uuid == "armed":
+                    name = "armed"
+                elif name.startswith("__DEFAULT_"):
                     name = uuid
                 if not name:
                     continue
@@ -103,22 +142,19 @@ class ArloLocation(ArloObject):
                 self._save([CUSTOM_MODE_UUID_KEY, device_id, name], uuid)
 
     def _resolve_active_mode(self, properties):
-        """Resolve the active mode from a V3 activeMode response properties dict.
+        """Resolve the active mode and custom device map from activeMode properties.
 
-        Returns a human-readable mode name or a plain mode_id string.
+        Returns a tuple: (location_mode, custom_device_map)
+        where custom_device_map maps device_id -> resolved_custom_mode_name.
         """
         mode = properties.get("mode", None)
-        if mode != CUSTOM_MODE_SENTINEL:
-            # Standard mode: standby, armHome, armAway - return as-is
-            return mode
-        # Custom mode: resolve UUID -> name for each device
-        custom = properties.get("custom", {})
-        names = []
-        for device_id, uuid in custom.items():
-            name = self._uuid_to_custom_name(device_id, uuid)
-            names.append(name)
-        # Return the first resolved name (single base station setup)
-        return names[0] if names else CUSTOM_MODE_SENTINEL
+        custom_raw = properties.get("custom", {})
+        custom_resolved = {}
+        if isinstance(custom_raw, dict):
+            for device_id, uuid in custom_raw.items():
+                name = self._uuid_to_custom_name(device_id, uuid)
+                custom_resolved[device_id] = name
+        return mode, custom_resolved
 
 
     def _extra_headers(self):
@@ -143,10 +179,13 @@ class ArloLocation(ArloObject):
         if resource == AUTOMATION_ACTIVE_MODE:
             props = event.get("properties", {})
             raw_props = props.get("properties", {})
-            mode = self._resolve_active_mode(raw_props)
+            mode, custom_devs = self._resolve_active_mode(raw_props)
             if mode is not None:
                 self._save_and_do_callbacks(MODE_KEY, mode)
-                self._propagate_mode_to_bases(mode)
+                if mode == CUSTOM_MODE_SENTINEL:
+                    self._update_bases_from_custom_map(custom_devs)
+                else:
+                    self._propagate_mode_to_bases(mode)
             mode_revision = props.get("revision", None)
             if mode_revision is not None:
                 self._save(MODE_REVISION_KEY, mode_revision)
@@ -157,7 +196,8 @@ class ArloLocation(ArloObject):
 
         # A (user requested?) mode change.
         if resource == "states":
-            mode = event.get("states", {}).get("activeMode", None)
+            props = event.get("states", {})
+            mode = props.get("activeMode", None)
             if mode is not None:
                 self._save_and_do_callbacks(MODE_KEY, mode)
                 self._propagate_mode_to_bases(mode)
@@ -223,97 +263,248 @@ class ArloLocation(ArloObject):
         """
         self._core.tasks.run_now(self.set_mode, id_or_name=id_or_name)
 
-    def _propagate_mode_to_bases(self, mode_id: str | None) -> None:
-        """Update MODE_KEY on all base stations associated with this location."""
+    @property
+    def is_custom_mode(self) -> bool:
+        """Return True if the location is currently in custom mode."""
+        return self.mode == CUSTOM_MODE_SENTINEL
+
+    def custom_modes_for_device(self, device_id: str) -> dict[str, str]:
+        """Return normalized dict of {mode_name: uuid} for the given device."""
+        modes: dict[str, str] = {}
+        for key, uuid in self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]):
+            if uuid is None:
+                continue
+            raw_name = key.split("/")[-1]
+            uuid_str = str(uuid)
+            if raw_name in ("__DEFAULT_ARMED__", "armed") or uuid_str == "armed":
+                name = "armed"
+            elif raw_name in ("__DEFAULT_DISARMED__", "disarmed") or uuid_str == "disarmed":
+                name = "disarmed"
+            elif raw_name.startswith("__DEFAULT_"):
+                name = uuid_str
+            else:
+                name = raw_name
+
+            if name not in modes or raw_name.startswith("__DEFAULT_"):
+                modes[name] = uuid_str
+        return modes
+
+    def active_custom_mode(self, device_id: str) -> str | None:
+        """Return the active custom mode name for the given device."""
+        for base in self._objs.base_stations:
+            if base.device_id == device_id or base.device_id.endswith("_" + device_id):
+                return base.mode
+        return None
+
+    @property
+    def active_custom_modes(self) -> dict[str, str]:
+        """Return dictionary mapping device_id -> active mode name for all devices in this location."""
+        modes: dict[str, str] = {}
+        for base in self._objs.base_stations:
+            for gid in self._device_ids:
+                if gid == base.device_id or gid.endswith("_" + base.device_id):
+                    modes[base.device_id] = base.mode
+                    break
+        return modes
+
+    def _update_bases_from_custom_map(
+        self, custom_devs: dict[str, str], target_device_id: str | None = None
+    ) -> None:
+        """Update MODE_KEY on base stations from customMode device map."""
+        if not custom_devs:
+            return
+        for base in self._objs.base_stations:
+            if target_device_id is not None and base.device_id != target_device_id:
+                continue
+            matched_mode = None
+            for dev_id, mode_name in custom_devs.items():
+                if (
+                    dev_id == base.device_id
+                    or dev_id.endswith("_" + base.device_id)
+                    or base.device_id.endswith("_" + dev_id)
+                ):
+                    matched_mode = mode_name
+                    break
+            if matched_mode is not None:
+                base._save_and_do_callbacks(MODE_KEY, matched_mode)
+
+    def _propagate_mode_to_bases(self, mode_id: str | None, device_id: str | None = None) -> None:
+        """Update MODE_KEY on base stations associated with this location.
+
+        :param mode_id: mode name to assign
+        :param device_id: if given, only update this base station
+        """
         if not mode_id:
             return
         for base in self._objs.base_stations:
+            if device_id is not None and base.device_id != device_id:
+                continue
             for gid in self._device_ids:
                 if gid == base.device_id or gid.endswith("_" + base.device_id):
                     base._save_and_do_callbacks(MODE_KEY, mode_id)
                     break
 
-    async def set_mode(self, id_or_name, force: bool = False):
-        """Set the location mode.
+    async def set_mode(
+        self, id_or_name: str, force: bool = False, device_id: str | None = None
+    ) -> bool:
+        """Set the location mode or a specific device's custom mode.
 
-        :param id_or_name: mode to use, as returned by available_modes:
+        :param id_or_name: mode to use (e.g. 'custom', 'armHome', 'standby', 'Home', 'armed')
         :param force: if True, send mode change even if location.mode already matches
+        :param device_id: optional target base station / gateway device ID
+        :return: True on success, False on failure
         """
-        # Convert to an ID.
-        mode_id = self._name_to_id(id_or_name)
-        if mode_id is None:
-            mode_id = id_or_name
-        if mode_id is None:
-            self._core.log.error(f"passed invalid id or name {id_or_name}")
-            return
-
-        # Need to change?
-        if not force and self.mode.lower() == mode_id.lower():
-            self.debug("no mode change needed")
-            return
-
-        self.debug(f"new-mode={mode_id}({id_or_name})")
         mode_revision = self._load(MODE_REVISION_KEY, 1)
         self.vdebug(f"old-revision={mode_revision}")
 
-        # Build the PUT body - standard modes vs V3 custom modes
-        custom_uuid = None
-        # First try with _device_ids (exact match)
-        for device_id in self._device_ids:
-            uuid = self._custom_uuid_for_device(device_id, mode_id)
+        # Check if caller wants to switch location into Custom Mode
+        if device_id is None and id_or_name.lower() in ("custom", CUSTOM_MODE_SENTINEL):
+            params: dict[str, Any] = {"mode": CUSTOM_MODE_SENTINEL}
+            data = await self._core.be.put(
+                LOCATION_ACTIVEMODE_PATH_FORMAT.format(self._id) + f"&revision={mode_revision}",
+                params=params,
+                headers=self._extra_headers(),
+            )
+            if data is None:
+                self._core.log.error("failed to set location to custom mode.")
+                return False
+
+            new_revision = data.get("revision", mode_revision)
+            self._save_and_do_callbacks(MODE_KEY, CUSTOM_MODE_SENTINEL)
+            self._save(MODE_REVISION_KEY, new_revision)
+            await self.update_mode()
+            return True
+
+        # Per-device mode change
+        if device_id is not None:
+            uuid = self._custom_uuid_for_device(device_id, id_or_name)
             if uuid is not None:
-                custom_uuid = (device_id, uuid)
-                break
-        # If not found, search all device_ids in the custom mode cache (case-insensitive)
-        if custom_uuid is None:
-            for key, uuid in self._load_matching([CUSTOM_MODE_UUID_KEY, "*", "*"]):
-                # key format: customModeUuid/<device_id>/<mode_name>
-                parts = key.split("/")
-                if len(parts) >= 2 and parts[-1].lower() == mode_id.lower():
-                    device_id = parts[-2]
-                    # strip userId prefix if present (e.g. "userId_deviceId" -> "deviceId")
-                    if "_" in device_id:
-                        device_id = device_id.split("_", 1)[-1]
-                    custom_uuid = (device_id, uuid)
-                    break
+                # Target device has this custom mode
+                params = {
+                    "mode": CUSTOM_MODE_SENTINEL,
+                    "custom": {device_id: uuid},
+                }
+                data = await self._core.be.put(
+                    LOCATION_ACTIVEMODE_PATH_FORMAT.format(self._id) + f"&revision={mode_revision}",
+                    params=params,
+                    headers=self._extra_headers(),
+                )
+                if data is None:
+                    self._core.log.error(f"failed to set mode for device {device_id}.")
+                    return False
 
-        if custom_uuid is not None:
-            device_id, uuid = custom_uuid
-            params = {
-                "mode": CUSTOM_MODE_SENTINEL,
-                "custom": {device_id: uuid}
-            }
-        else:
+                new_revision = data.get("revision", mode_revision)
+                mode_name = self._uuid_to_custom_name(device_id, uuid)
+                self._save_and_do_callbacks(MODE_KEY, CUSTOM_MODE_SENTINEL)
+                self._save(MODE_REVISION_KEY, new_revision)
+                self._update_bases_from_custom_map({device_id: mode_name}, target_device_id=device_id)
+                return True
+
+            # If device has custom modes configured, refuse to borrow another device's mode or fall back
+            device_custom_modes = list(self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]))
+            if device_custom_modes:
+                self._core.log.error(
+                    f"device {device_id} has no custom mode '{id_or_name}', not changing mode"
+                )
+                return False
+
+            # Device has no custom modes configured (e.g. V1/V2 or non-custom V3 base station); fall back to location-wide mode
+            mode_id = self._name_to_id(id_or_name) or id_or_name
+            if not force and self.mode.lower() == mode_id.lower():
+                self.debug("no mode change needed")
+                return True
+
             params = {"mode": mode_id}
+            data = await self._core.be.put(
+                LOCATION_ACTIVEMODE_PATH_FORMAT.format(self._id) + f"&revision={mode_revision}",
+                params=params,
+                headers=self._extra_headers(),
+            )
+            if data is None:
+                self._core.log.error(f"failed to set mode {mode_id} via device {device_id}.")
+                return False
 
+            new_revision = data.get("revision", mode_revision)
+            self._save_and_do_callbacks(MODE_KEY, mode_id)
+            self._save(MODE_REVISION_KEY, new_revision)
+            self._propagate_mode_to_bases(mode_id)
+            return True
+
+        # Location-level mode change (device_id is None)
+        mode_id = self._name_to_id(id_or_name)
+        if mode_id is None:
+            mode_id = id_or_name
+
+        # Custom mode requested on location without device_id: check if uniquely resolvable
+        matching_devices: list[tuple[str, str]] = []
+        for gid in self._device_ids:
+            dev_uuid = self._custom_uuid_for_device(gid, mode_id)
+            if dev_uuid is not None:
+                matching_devices.append((gid, dev_uuid))
+
+        if len(matching_devices) == 1:
+            target_id, dev_uuid = matching_devices[0]
+            custom_params: dict[str, Any] = {"mode": CUSTOM_MODE_SENTINEL, "custom": {target_id: dev_uuid}}
+            data = await self._core.be.put(
+                LOCATION_ACTIVEMODE_PATH_FORMAT.format(self._id) + f"&revision={mode_revision}",
+                params=custom_params,
+                headers=self._extra_headers(),
+            )
+            if data is None:
+                self._core.log.error(f"failed to set mode {mode_id} for device {target_id}.")
+                return False
+
+            new_revision = data.get("revision", mode_revision)
+            resolved_name = self._uuid_to_custom_name(target_id, dev_uuid)
+            self._save_and_do_callbacks(MODE_KEY, CUSTOM_MODE_SENTINEL)
+            self._save(MODE_REVISION_KEY, new_revision)
+            self._update_bases_from_custom_map({target_id: resolved_name}, target_device_id=target_id)
+            return True
+        elif len(matching_devices) > 1:
+            self._core.log.error(
+                f"mode '{id_or_name}' is ambiguous across multiple devices in location. "
+                "Specify device_id to target a specific device."
+            )
+            return False
+
+        # Otherwise, standard / location-wide mode
+        if not force and self.mode.lower() == mode_id.lower():
+            self.debug("no mode change needed")
+            return True
+
+        params = {"mode": mode_id}
         data = await self._core.be.put(
             LOCATION_ACTIVEMODE_PATH_FORMAT.format(self._id) + f"&revision={mode_revision}",
             params=params,
-            headers=self._extra_headers())
-
+            headers=self._extra_headers(),
+        )
         if data is None:
-            self._core.log.error("failed to set mode.")
-            return
+            self._core.log.error(f"failed to set location mode {mode_id}.")
+            return False
 
-        mode_revision = data.get("revision")
-        self.vdebug(f"new-revision={mode_revision}")
-
+        new_revision = data.get("revision", mode_revision)
         self._save_and_do_callbacks(MODE_KEY, mode_id)
-        self._save(MODE_REVISION_KEY, mode_revision)
+        self._save(MODE_REVISION_KEY, new_revision)
         self._propagate_mode_to_bases(mode_id)
+        return True
 
     async def update_mode(self):
-        """Check and update the base's current mode."""
+        """Check and update the location and base stations' current mode."""
         data = await self._core.be.get(LOCATION_ACTIVEMODE_PATH_FORMAT.format(self._id),
                                       headers=self._extra_headers())
         if data is None:
             self._core.log.error("failed to read active mode.")
             return
-        mode_id = self._resolve_active_mode(data.get("properties", {}))
+        mode, custom_devs = self._resolve_active_mode(data.get("properties", {}))
         mode_revision = data.get("revision")
-        self._save_and_do_callbacks(MODE_KEY, mode_id)
-        self._save(MODE_REVISION_KEY, mode_revision)
-        self._propagate_mode_to_bases(mode_id)
+        if mode is not None:
+            self._save_and_do_callbacks(MODE_KEY, mode)
+            if mode == CUSTOM_MODE_SENTINEL:
+                self._update_bases_from_custom_map(custom_devs)
+            else:
+                self._propagate_mode_to_bases(mode)
+        if mode_revision is not None:
+            self._save(MODE_REVISION_KEY, mode_revision)
 
     async def update_modes(self, _initial=False):
         """Get and update the available modes for the base."""

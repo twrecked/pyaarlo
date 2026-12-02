@@ -33,6 +33,7 @@ from .config import (
 from .recording import record_camera, recording_timezone
 from .targets import parse_targets, resolve_devices, resolve_location
 from .. import PyArlo
+from ..base_station import ArloBaseStation
 from ..media import (
     extract_base_dir_from_format,
     format_bytes,
@@ -889,6 +890,62 @@ def location_list(cli_ctx: CLIContext) -> None:
     run_async_cli(cli_ctx, _list())
 
 
+@location.command("get-mode")
+@click.option("-l", "--location", "loc_target", default=None, help="Location name or ID (optional if only 1 location)")
+@click.option("--json", "json_output", is_flag=True, default=False, help="Output in JSON format")
+@click.pass_obj
+def location_get_mode(cli_ctx: CLIContext, loc_target: str | None, json_output: bool) -> None:
+    """Get the current live armed/disarmed mode for a location (and per-device modes in Custom Mode)."""
+    async def _get_mode() -> int:
+        inline = bool(cli_ctx.config.get("inline_mode", False))
+        arlo = await create_pyarlo(
+            cli_ctx.config,
+            wait_for_setup=inline,
+            start_background=inline,
+            refresh_devices=True,
+        )
+        try:
+            target_loc = resolve_location(arlo.locations, loc_target)
+            if target_loc is None:
+                if not arlo.locations:
+                    click.echo("Error: No locations found on this Arlo account.", err=True)
+                elif loc_target is None:
+                    click.echo("Error: Multiple locations found. Please specify --location <name-or-id>.", err=True)
+                else:
+                    click.echo(f"Error: Location '{loc_target}' not found.", err=True)
+                return 1
+
+            # Fetch live activeMode
+            await target_loc.update_mode()
+
+            device_modes = target_loc.active_custom_modes
+            if json_output:
+                import json
+                out_data = {
+                    "location": target_loc.name,
+                    "id": target_loc.device_id,
+                    "mode": target_loc.mode,
+                    "is_custom_mode": target_loc.is_custom_mode,
+                    "devices": device_modes,
+                }
+                click.echo(json.dumps(out_data, indent=2))
+                return 0
+
+            click.echo(f"Location:    {target_loc.name} (ID: {target_loc.device_id})")
+            click.echo(f"Active Mode: {target_loc.mode}")
+            if target_loc.is_custom_mode:
+                click.echo("Device Custom Modes:")
+                for dev_id, dev_mode in device_modes.items():
+                    base = next((b for b in arlo.base_stations if b.device_id == dev_id), None)
+                    dev_name = base.name if base else dev_id
+                    click.echo(f"  - {dev_name} ({dev_id}): {dev_mode}")
+            return 0
+        finally:
+            await arlo.stop(logout=False)
+
+    run_async_cli(cli_ctx, _get_mode())
+
+
 @location.command("set-mode")
 @click.argument("mode")
 @click.option("-l", "--location", "loc_target", default=None, help="Location name or ID (optional if only 1 location)")
@@ -927,6 +984,220 @@ def location_set_mode(cli_ctx: CLIContext, mode: str, loc_target: str | None) ->
             await arlo.stop(logout=False)
 
     run_async_cli(cli_ctx, _set_mode())
+
+
+# -------------------------------------------------------------------------
+# Device
+# -------------------------------------------------------------------------
+@cli.group()
+def device() -> None:
+    """View and change individual device or SmartHub modes."""
+    pass
+
+
+@device.command("get-mode")
+@click.argument("device_target")
+@click.option("-l", "--location", "loc_target", default=None, help="Location name or ID (optional if only 1 location)")
+@click.option("--json", "json_output", is_flag=True, default=False, help="Output in JSON format")
+@click.pass_obj
+def device_get_mode(cli_ctx: CLIContext, device_target: str, loc_target: str | None, json_output: bool) -> None:
+    """Get the current live mode for a device or SmartHub."""
+    async def _get() -> int:
+        inline = bool(cli_ctx.config.get("inline_mode", False))
+        arlo = await create_pyarlo(
+            cli_ctx.config,
+            wait_for_setup=inline,
+            start_background=inline,
+            refresh_devices=True,
+        )
+        try:
+            candidates: list[Any] = []
+            candidates.extend(arlo.base_stations)
+            candidates.extend(arlo.doorbells)
+            candidates.extend(arlo.cameras)
+
+            matched, missing = resolve_devices(candidates, [device_target])
+            if not matched:
+                click.echo(f"Error: Device '{device_target}' not found.", err=True)
+                return 1
+
+            dev = matched[0]
+            is_base = isinstance(dev, ArloBaseStation) or getattr(dev, "device_type", "") == "basestation"
+            parent_id = getattr(dev, "parent_id", None)
+            dev_id = getattr(dev, "device_id", "")
+            parent_hub = None
+            if not is_base and parent_id and parent_id != dev_id:
+                parent_hub = next((b for b in arlo.base_stations if b.device_id == parent_id), None)
+
+            target_loc = None
+            base_for_loc = dev if is_base else (parent_hub or getattr(dev, "base_station", None))
+            if base_for_loc:
+                base_dev_id = str(getattr(base_for_loc, "device_id", ""))
+                for loc in arlo.locations:
+                    device_ids = [str(gid) for gid in getattr(loc, "device_ids", [])]
+                    if any(gid == base_dev_id or gid.endswith("_" + base_dev_id) for gid in device_ids):
+                        target_loc = loc
+                        break
+
+            if target_loc is None:
+                target_loc = resolve_location(arlo.locations, loc_target)
+
+            if target_loc:
+                await target_loc.update_mode()
+
+            active_mode = getattr(dev, "mode", "unknown")
+            custom_modes = target_loc.custom_modes_for_device(dev_id) if target_loc else {}
+            if not custom_modes and parent_hub and target_loc:
+                custom_modes = target_loc.custom_modes_for_device(parent_hub.device_id)
+
+            if json_output:
+                import json
+                out = {
+                    "name": dev.name,
+                    "device_id": dev_id,
+                    "device_type": getattr(dev, "device_type", "unknown"),
+                    "mode": active_mode,
+                    "parent_hub": parent_hub.name if parent_hub else None,
+                    "parent_id": parent_id,
+                    "location": target_loc.name if target_loc else None,
+                    "location_mode": target_loc.mode if target_loc else None,
+                    "available_custom_modes": custom_modes,
+                }
+                click.echo(json.dumps(out, indent=2))
+                return 0
+
+            click.echo(f"Device:        {dev.name} ({dev_id})")
+            click.echo(f"Type:          {getattr(dev, 'device_type', 'unknown')}")
+            if parent_hub:
+                click.echo(f"Parent Hub:    {parent_hub.name} ({parent_hub.device_id})")
+            if target_loc:
+                click.echo(f"Location:      {target_loc.name} (Mode: {target_loc.mode})")
+            click.echo(f"Active Mode:   {active_mode}")
+            if custom_modes:
+                click.echo("Custom Modes:")
+                for c_name, c_uuid in custom_modes.items():
+                    click.echo(f"  - {c_name} (UUID: {c_uuid})")
+            return 0
+        finally:
+            await arlo.stop(logout=False)
+
+    run_async_cli(cli_ctx, _get())
+
+
+@device.command("set-mode")
+@click.argument("device_target")
+@click.argument("mode")
+@click.option("-l", "--location", "loc_target", default=None, help="Location name or ID (optional if only 1 location)")
+@click.option("--allow-hub", is_flag=True, default=False, help="Allow setting parent SmartHub mode when targeting an attached camera")
+@click.option("--force", is_flag=True, default=False, help="Send mode change even if current mode already matches")
+@click.pass_obj
+def device_set_mode(
+    cli_ctx: CLIContext,
+    device_target: str,
+    mode: str,
+    loc_target: str | None,
+    allow_hub: bool,
+    force: bool,
+) -> None:
+    """Set the mode of an individual device or SmartHub in Custom Mode."""
+    async def _set() -> int:
+        inline = bool(cli_ctx.config.get("inline_mode", False))
+        arlo = await create_pyarlo(
+            cli_ctx.config,
+            wait_for_setup=inline,
+            start_background=inline,
+            refresh_devices=True,
+        )
+        try:
+            candidates: list[Any] = []
+            candidates.extend(arlo.base_stations)
+            candidates.extend(arlo.doorbells)
+            candidates.extend(arlo.cameras)
+
+            matched, missing = resolve_devices(candidates, [device_target])
+            if not matched:
+                click.echo(f"Error: Device '{device_target}' not found.", err=True)
+                return 1
+
+            dev = matched[0]
+            is_base = isinstance(dev, ArloBaseStation) or getattr(dev, "device_type", "") == "basestation"
+            dev_id = getattr(dev, "device_id", "")
+            parent_id = getattr(dev, "parent_id", None)
+            target_to_set = dev
+
+            if not is_base and parent_id and parent_id != dev_id:
+                parent_hub = next((b for b in arlo.base_stations if b.device_id == parent_id), None)
+                if not allow_hub:
+                    hub_name = parent_hub.name if parent_hub else parent_id
+                    click.echo(
+                        f"Notice: '{dev.name}' is attached to SmartHub '{hub_name}' ({parent_id}).\n"
+                        "In Arlo V3, cameras on a SmartHub share the SmartHub's active custom mode.\n"
+                        f"To set the SmartHub mode, target '{hub_name}' directly or pass '--allow-hub'.",
+                        err=True,
+                    )
+                    return 1
+                if parent_hub is not None:
+                    target_to_set = parent_hub
+
+            target_dev_id = getattr(target_to_set, "device_id", dev_id)
+
+            target_loc = None
+            target_dev_str = str(target_dev_id)
+            for loc in arlo.locations:
+                device_ids = [str(gid) for gid in getattr(loc, "device_ids", [])]
+                if any(gid == target_dev_str or gid.endswith("_" + target_dev_str) for gid in device_ids):
+                    target_loc = loc
+                    break
+
+            if target_loc is None:
+                target_loc = resolve_location(arlo.locations, loc_target)
+
+            if target_loc is None:
+                click.echo(f"Error: No location found for device '{target_to_set.name}'.", err=True)
+                return 1
+
+            # Verify that the location is in Custom Mode live
+            await target_loc.update_mode()
+            if not target_loc.is_custom_mode:
+                click.echo(
+                    f"Error: Location '{target_loc.name}' is currently in standard mode '{target_loc.mode}'.\n"
+                    "Individual device modes can only be changed when Custom Mode is active.\n"
+                    "Switch to Custom Mode first with: pyaarlo location set-mode custom",
+                    err=True,
+                )
+                return 1
+
+            # Validate that the requested mode is a known custom mode for this device
+            custom_modes = target_loc.custom_modes_for_device(target_dev_id)
+            matched_custom = None
+            for c_name in custom_modes:
+                if c_name.lower() == mode.lower():
+                    matched_custom = c_name
+                    break
+
+            if matched_custom is None:
+                avail = ", ".join(custom_modes.keys()) if custom_modes else "none"
+                click.echo(
+                    f"Error: Mode '{mode}' is not a valid custom mode for '{target_to_set.name}'.\n"
+                    f"Available custom modes: {avail}",
+                    err=True,
+                )
+                return 1
+
+            click.echo(f"Setting mode '{matched_custom}' on '{target_to_set.name}' ({target_dev_id}) in '{target_loc.name}'...")
+            success = await target_loc.set_mode(matched_custom, force=force, device_id=target_dev_id)
+            if not success:
+                click.echo(f"Error: Failed to set mode '{mode}' on '{target_to_set.name}'.", err=True)
+                return 1
+
+            await target_loc.update_mode()
+            updated_mode = target_loc.active_custom_mode(target_dev_id) or getattr(target_to_set, "mode", "unknown")
+            click.echo(f"Success: [{target_to_set.name}] Mode changed to '{updated_mode}' (Location: {target_loc.mode})")
+            return 0
+        finally:
+            await arlo.stop(logout=False)
+
+    run_async_cli(cli_ctx, _set())
 
 
 # -------------------------------------------------------------------------

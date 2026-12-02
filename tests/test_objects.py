@@ -932,3 +932,276 @@ async def test_refresh_devices_restricted_access_warning(core_factory, objs):
     warn_msg = core.log.warning.call_args[0][0]
     assert "Restricted Light" in warn_msg
     assert "Allow Access Rights" in warn_msg
+
+
+@pytest.mark.asyncio
+async def test_v3_custom_modes_independent_device_control(core_factory, objs):
+    """Setting mode of one base in custom mode targets only that base and preserves other bases."""
+    from unittest.mock import AsyncMock
+    from pyaarlo.base_station import ArloBaseStation
+    from pyaarlo.constant import MODE_KEY
+    from pyaarlo.location import ArloLocation, CUSTOM_MODE_UUID_KEY, CUSTOM_MODE_SENTINEL
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+    core.be.put = AsyncMock(return_value={"revision": 10})
+
+    loc_data = {
+        "locationId": "loc-uuid-1",
+        "locationName": "Home",
+        "gatewayDeviceIds": ["BASE-A", "BASE-B"],
+    }
+    location = ArloLocation(core, objs, loc_data, user=True)
+    location._save_and_do_callbacks(MODE_KEY, CUSTOM_MODE_SENTINEL)
+
+    # Register custom modes for BASE-A and BASE-B
+    location._parse_custom_modes({
+        "BASE-A": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-a-home": {"name": "Home"},
+        },
+        "BASE-B": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-b-home": {"name": "Home"},
+        },
+    })
+
+    base_a = ArloBaseStation("Base A", core, objs, {
+        "deviceId": "BASE-A",
+        "deviceName": "Base A",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    base_b = ArloBaseStation("Base B", core, objs, {
+        "deviceId": "BASE-B",
+        "deviceName": "Base B",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    base_a._save_and_do_callbacks(MODE_KEY, "armed")
+    base_b._save_and_do_callbacks(MODE_KEY, "armed")
+
+    objs.locations = [location]
+    objs.base_stations = [base_a, base_b]
+
+    # Change Base B to Home mode (case-insensitive 'home')
+    await base_b.set_mode("home")
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "custom", "custom": {"BASE-B": "uuid-b-home"}}
+    assert base_b.mode == "Home"
+    assert base_a.mode == "armed"  # Base A is completely untouched
+
+    # Change Base B to disarmed
+    core.be.put.reset_mock()
+    await base_b.set_mode("disarmed")
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "custom", "custom": {"BASE-B": "disarmed"}}
+    assert base_b.mode == "disarmed"
+    assert base_a.mode == "armed"
+
+    # Base B refuses an unknown mode not in its custom modes
+    core.be.put.reset_mock()
+    res = await base_b.set_mode("unknown_mode")
+    assert res is False
+    assert not core.be.put.called
+
+
+@pytest.mark.asyncio
+async def test_v3_custom_modes_active_mode_refresh_and_events(core_factory, objs):
+    """activeMode GET and stream events in Custom Mode properly update each base station distinctly."""
+    from unittest.mock import AsyncMock
+    from pyaarlo.base_station import ArloBaseStation
+    from pyaarlo.constant import MODE_KEY
+    from pyaarlo.location import ArloLocation, AUTOMATION_ACTIVE_MODE
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+
+    loc_data = {
+        "locationId": "loc-uuid-1",
+        "locationName": "Home",
+        "gatewayDeviceIds": ["BASE-A", "BASE-B"],
+    }
+    location = ArloLocation(core, objs, loc_data, user=True)
+
+    location._parse_custom_modes({
+        "BASE-A": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-a-home": {"name": "Home"},
+        },
+        "BASE-B": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-b-home": {"name": "Home"},
+        },
+    })
+
+    base_a = ArloBaseStation("Base A", core, objs, {
+        "deviceId": "BASE-A",
+        "deviceName": "Base A",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    base_b = ArloBaseStation("Base B", core, objs, {
+        "deviceId": "BASE-B",
+        "deviceName": "Base B",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    objs.locations = [location]
+    objs.base_stations = [base_a, base_b]
+
+    # Simulate live update_mode returning distinct modes for Base A and Base B
+    core.be.get = AsyncMock(return_value={
+        "revision": 20,
+        "properties": {
+            "mode": "custom",
+            "custom": {
+                "BASE-A": "armed",
+                "BASE-B": "uuid-b-home",
+            },
+        },
+    })
+
+    await location.update_mode()
+    assert location.mode == "custom"
+    assert location.is_custom_mode is True
+    assert base_a.mode == "armed"
+    assert base_b.mode == "Home"
+    assert location.active_custom_modes == {"BASE-A": "armed", "BASE-B": "Home"}
+
+    # Simulate incoming stream event updating Base A to disarmed
+    location._event_handler(AUTOMATION_ACTIVE_MODE, {
+        "properties": {
+            "revision": 21,
+            "properties": {
+                "mode": "custom",
+                "custom": {
+                    "BASE-A": "disarmed",
+                    "BASE-B": "uuid-b-home",
+                },
+            },
+        },
+    })
+
+    assert location.mode == "custom"
+    assert base_a.mode == "disarmed"
+    assert base_b.mode == "Home"
+
+
+@pytest.mark.asyncio
+async def test_v3_custom_modes_enter_and_exit_transitions(core_factory, objs):
+    """Switching into Custom Mode sends {'mode': 'custom'} and switching to standard sends standard mode."""
+    from unittest.mock import AsyncMock
+    from pyaarlo.base_station import ArloBaseStation
+    from pyaarlo.constant import MODE_KEY
+    from pyaarlo.location import ArloLocation
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+    core.be.put = AsyncMock(return_value={"revision": 30})
+    core.be.get = AsyncMock(return_value={
+        "revision": 30,
+        "properties": {
+            "mode": "custom",
+            "custom": {"BASE-A": "armed"},
+        },
+    })
+
+    location = ArloLocation(core, objs, {
+        "locationId": "loc-uuid-1",
+        "locationName": "Home",
+        "gatewayDeviceIds": ["BASE-A"],
+    }, user=True)
+    location._save_and_do_callbacks(MODE_KEY, "armHome")
+
+    base = ArloBaseStation("Base A", core, objs, {
+        "deviceId": "BASE-A",
+        "deviceName": "Base A",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    objs.locations = [location]
+    objs.base_stations = [base]
+
+    # Enter custom mode
+    await location.set_mode("custom")
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "custom"}
+    assert location.mode == "custom"
+    assert location.is_custom_mode is True
+
+    # Exit custom mode to standard 'armAway'
+    core.be.put.reset_mock()
+    await location.set_mode("armAway")
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "armAway"}
+    assert location.mode == "armAway"
+    assert base.mode == "armAway"
+    assert location.is_custom_mode is False
+
+
+@pytest.mark.asyncio
+async def test_v3_child_device_mode_delegation(core_factory, objs):
+    """Child doorbell/camera delegates mode queries and commands to its base station."""
+    from unittest.mock import AsyncMock
+    from pyaarlo.base_station import ArloBaseStation
+    from pyaarlo.doorbell import ArloDoorBell
+    from pyaarlo.constant import MODE_KEY
+    from pyaarlo.location import ArloLocation
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+    core.be.put = AsyncMock(return_value={"revision": 40})
+
+    location = ArloLocation(core, objs, {
+        "locationId": "loc-uuid-1",
+        "locationName": "Home",
+        "gatewayDeviceIds": ["HUB-01"],
+    }, user=True)
+
+    hub = ArloBaseStation("SmartHub", core, objs, {
+        "deviceId": "HUB-01",
+        "deviceName": "SmartHub",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    hub._save_and_do_callbacks(MODE_KEY, "armed")
+
+    bell = ArloDoorBell("Front Door", core, objs, {
+        "deviceId": "BELL-01",
+        "deviceName": "Front Door",
+        "deviceType": "doorbell",
+        "parentId": "HUB-01",
+        "modelId": "AVD2001",
+    })
+
+    location._parse_custom_modes({
+        "HUB-01": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-home": {"name": "Home"},
+        },
+    })
+
+    objs.locations = [location]
+    objs.base_stations = [hub]
+    objs.doorbells = [bell]
+
+    # Child bell's mode property reflects the hub's mode
+    assert bell.mode == "armed"
+
+    # Setting mode via bell delegates to hub's set_mode
+    await bell.set_mode("Home")
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "custom", "custom": {"HUB-01": "uuid-home"}}
+    assert hub.mode == "Home"
+    assert bell.mode == "Home"

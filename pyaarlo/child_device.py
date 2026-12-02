@@ -111,6 +111,21 @@ class ArloChildDevice(ArloDevice):
         return None
 
     @property
+    def mode(self) -> str:
+        """Returns the current mode of this device or its controlling base station."""
+        base = self.base_station
+        if base is not None:
+            return base.mode
+        return "unknown"
+
+    async def set_mode(self, mode_name: str) -> bool:
+        """Set the mode on this device (if standalone) or its controlling base station."""
+        base = self.base_station
+        if base is not None:
+            return await base.set_mode(mode_name)
+        return False
+
+    @property
     def is_unavailable(self):
         if not self.base_station:
             return True

@@ -638,3 +638,97 @@ def test_pyaarlo_list_access_display():
                 assert res_status.exit_code == 0
                 assert "⚠️  Warning: 1 shared device(s) lack 'Allow Access Rights'" in res_status.output
                 assert "Shared Restricted Light" in res_status.output
+
+
+def test_pyaarlo_location_and_device_mode_cli():
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    runner = CliRunner()
+
+    mock_base = MagicMock()
+    mock_base.name = "SmartHub"
+    mock_base.device_id = "HUB-123"
+    mock_base.model_id = "VMB4540"
+    mock_base.device_type = "basestation"
+    mock_base.mode = "Home"
+
+    mock_cam = MagicMock()
+    mock_cam.name = "Front Cam"
+    mock_cam.device_id = "CAM-123"
+    mock_cam.parent_id = "HUB-123"
+    mock_cam.device_type = "camera"
+    mock_cam.mode = "Home"
+
+    mock_loc = MagicMock()
+    mock_loc.name = "Home"
+    mock_loc.device_id = "LOC-123"
+    mock_loc.mode = "custom"
+    mock_loc.is_custom_mode = True
+    mock_loc.device_ids = ["HUB-123"]
+    mock_loc.active_custom_modes = {"HUB-123": "Home"}
+    mock_loc.custom_modes_for_device.return_value = {"Home": "uuid-home", "armed": "armed"}
+    mock_loc.active_custom_mode.return_value = "Home"
+    mock_loc.update_mode = AsyncMock()
+    mock_loc.set_mode = AsyncMock(return_value=True)
+
+    mock_arlo = MagicMock()
+    mock_arlo.locations = [mock_loc]
+    mock_arlo.base_stations = [mock_base]
+    mock_arlo.cameras = [mock_cam]
+    mock_arlo.doorbells = []
+    mock_arlo.stop = AsyncMock()
+
+    with patch("pyaarlo.cli.main_cmd.create_pyarlo", return_value=mock_arlo):
+        # 1. location get-mode
+        res = runner.invoke(pyaarlo_cli, ["location", "get-mode"])
+        assert res.exit_code == 0
+        assert "Active Mode: custom" in res.output
+        assert "SmartHub (HUB-123): Home" in res.output
+
+        # 2. location get-mode --json
+        res_json = runner.invoke(pyaarlo_cli, ["location", "get-mode", "--json"])
+        assert res_json.exit_code == 0
+        parsed = json.loads(res_json.output)
+        assert parsed["mode"] == "custom"
+        assert parsed["devices"] == {"HUB-123": "Home"}
+
+        # 3. device get-mode SmartHub
+        res_dev = runner.invoke(pyaarlo_cli, ["device", "get-mode", "SmartHub"])
+        assert res_dev.exit_code == 0
+        assert "Device:        SmartHub (HUB-123)" in res_dev.output
+        assert "Active Mode:   Home" in res_dev.output
+        assert "Home (UUID: uuid-home)" in res_dev.output
+
+        # 4. device get-mode Front Cam (child device showing parent hub)
+        res_cam = runner.invoke(pyaarlo_cli, ["device", "get-mode", "Front Cam"])
+        assert res_cam.exit_code == 0
+        assert "Parent Hub:    SmartHub (HUB-123)" in res_cam.output
+
+        # 5. device set-mode Front Cam without --allow-hub warns user
+        res_warn = runner.invoke(pyaarlo_cli, ["device", "set-mode", "Front Cam", "armed"])
+        assert res_warn.exit_code == 1
+        assert "Notice: 'Front Cam' is attached to SmartHub 'SmartHub'" in res_warn.output
+        assert "--allow-hub" in res_warn.output
+
+        # 6. device set-mode Front Cam with --allow-hub sets SmartHub mode
+        mock_loc.active_custom_mode.return_value = "armed"
+        res_set = runner.invoke(pyaarlo_cli, ["device", "set-mode", "Front Cam", "armed", "--allow-hub"])
+        assert res_set.exit_code == 0
+        assert "Success: [SmartHub] Mode changed to 'armed'" in res_set.output
+        mock_loc.set_mode.assert_called_with("armed", force=False, device_id="HUB-123")
+
+        # 7. Refuses device set-mode when location is in standard mode
+        mock_loc.is_custom_mode = False
+        mock_loc.mode = "armHome"
+        res_std = runner.invoke(pyaarlo_cli, ["device", "set-mode", "SmartHub", "armed"])
+        assert res_std.exit_code == 1
+        assert "currently in standard mode 'armHome'" in res_std.output
+
+        # 8. Refuses device set-mode when mode is not a valid custom mode for that device
+        mock_loc.is_custom_mode = True
+        mock_loc.mode = "custom"
+        res_inv = runner.invoke(pyaarlo_cli, ["device", "set-mode", "SmartHub", "night_mode"])
+        assert res_inv.exit_code == 1
+        assert "is not a valid custom mode" in res_inv.output
+
