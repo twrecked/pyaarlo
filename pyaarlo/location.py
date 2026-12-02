@@ -198,7 +198,9 @@ class ArloLocation(ArloObject):
         if resource == "states":
             props = event.get("states", {})
             mode = props.get("activeMode", None)
-            if mode is not None:
+            if mode is None:
+                mode = event.get("activeMode", None)
+            if mode is not None and mode != "unknown":
                 self._save_and_do_callbacks(MODE_KEY, mode)
                 self._propagate_mode_to_bases(mode)
 

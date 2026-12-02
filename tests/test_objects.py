@@ -1343,3 +1343,169 @@ async def test_v3_base_mode_standard_mode_fallback_when_custom_modes_present(cor
     assert not core.be.put.called
     assert location.mode == "standby"
 
+
+@pytest.mark.asyncio
+async def test_v3_sanitized_stream_event_lifecycle(core_factory, objs):
+    """Sanitized test based on live Arlo event stream trace.
+
+    Verifies the full stream lifecycle:
+    1. Switching location to Custom Mode parses the full device map and sets each device.
+    2. Noisy subsequent 'states' events with 'unknown' or rule fragments do not corrupt state.
+    3. Changing a single device (e.g. Doorbell -> Home) updates only that device while preserving others.
+    4. feedNotification modeChange events update device state.
+    5. Switching location back to Standby sets all devices to standby and ignores trailing noise.
+    """
+    from pyaarlo.base_station import ArloBaseStation
+    from pyaarlo.doorbell import ArloDoorBell
+    from pyaarlo.location import ArloLocation, AUTOMATION_ACTIVE_MODE
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+
+    loc_id = "12fe0b43-b134-45c8-b342-1d028e8869ca"
+    location = ArloLocation(core, objs, {
+        "locationId": loc_id,
+        "locationName": "Home",
+        "gatewayDeviceIds": ["BASE-A", "BASE-B", "BELL-01"],
+    }, user=True)
+
+    base_a = ArloBaseStation("Front Base", core, objs, {
+        "deviceId": "BASE-A",
+        "deviceName": "Front Base",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    base_b = ArloBaseStation("Rear Base", core, objs, {
+        "deviceId": "BASE-B",
+        "deviceName": "Rear Base",
+        "deviceType": "basestation",
+        "modelId": "VMB4540",
+    })
+    bell = ArloBaseStation("Front Door Bell", core, objs, {
+        "deviceId": "BELL-01",
+        "deviceName": "Front Door Bell",
+        "deviceType": "basestation",
+        "modelId": "AVD2001",
+    })
+
+    location._parse_custom_modes({
+        "BASE-A": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-a-home": {"name": "Home"},
+        },
+        "BASE-B": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-b-home": {"name": "Home"},
+        },
+        "BELL-01": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "uuid-bell-home": {"name": "Home"},
+        },
+    })
+
+    objs.locations = [location]
+    objs.base_stations = [base_a, base_b, bell]
+
+    # --- Phase 1: Enabling Custom Mode ---
+    # Live snapshot: mode='custom', BASE-A is armed, BASE-B is Home, BELL-01 is disarmed
+    location._event_handler(AUTOMATION_ACTIVE_MODE, {
+        "resource": "automation/activeMode",
+        "locationId": loc_id,
+        "action": "is",
+        "properties": {
+            "schemaVersion": 1,
+            "properties": {
+                "mode": "custom",
+                "custom": {
+                    "BASE-A": "armed",
+                    "BASE-B": "uuid-b-home",
+                    "BELL-01": "disarmed",
+                },
+            },
+            "revision": 1796229757895,
+        },
+    })
+
+    assert location.mode == "custom"
+    assert location.is_custom_mode is True
+    assert base_a.mode == "armed"
+    assert base_b.mode == "Home"
+    assert bell.mode == "disarmed"
+
+    # Inbound noise: Arlo emits 'states' packets with activeMode="unknown"
+    location._event_handler("states", {"schemaVersion": 1, "activeMode": "unknown", "source": "device"})
+    assert location.mode == "custom"
+    assert base_a.mode == "armed"
+    assert base_b.mode == "Home"
+    assert bell.mode == "disarmed"
+
+    # --- Phase 2: Setting single device (BELL-01 -> Home) ---
+    location._event_handler(AUTOMATION_ACTIVE_MODE, {
+        "resource": "automation/activeMode",
+        "locationId": loc_id,
+        "action": "is",
+        "properties": {
+            "schemaVersion": 1,
+            "properties": {
+                "mode": "custom",
+                "custom": {
+                    "BASE-A": "armed",
+                    "BASE-B": "uuid-b-home",
+                    "BELL-01": "uuid-bell-home",
+                },
+            },
+            "revision": 1796229816361,
+        },
+    })
+
+    assert location.mode == "custom"
+    assert base_a.mode == "armed"
+    assert base_b.mode == "Home"
+    assert bell.mode == "Home"
+
+    # Device feedNotification arrives for BELL-01
+    await bell._event_handler("feedNotification", {
+        "resource": "feedNotification",
+        "type": "modeChange",
+        "deviceId": "BELL-01",
+        "activeMode": "Home",
+    })
+    assert bell.mode == "Home"
+
+    # --- Phase 3: Moving location back to Standby ---
+    # Live snapshot: mode='standby' with previous custom map preserved
+    location._event_handler(AUTOMATION_ACTIVE_MODE, {
+        "resource": "automation/activeMode",
+        "locationId": loc_id,
+        "action": "is",
+        "properties": {
+            "schemaVersion": 1,
+            "properties": {
+                "mode": "standby",
+                "custom": {
+                    "BASE-A": "armed",
+                    "BASE-B": "uuid-b-home",
+                    "BELL-01": "uuid-bell-home",
+                },
+            },
+            "revision": 1796229880425,
+        },
+    })
+
+    assert location.mode == "standby"
+    assert location.is_custom_mode is False
+    assert base_a.mode == "standby"
+    assert base_b.mode == "standby"
+    assert bell.mode == "standby"
+
+    # Trailing noise: subsequent 'states' packets with activeMode="unknown"
+    location._event_handler("states", {"schemaVersion": 1, "activeMode": "unknown", "source": "device"})
+    assert location.mode == "standby"
+    assert base_a.mode == "standby"
+    assert base_b.mode == "standby"
+    assert bell.mode == "standby"
+
+
