@@ -163,17 +163,41 @@ pyaarlo light brightness 200 "Side Light"
 ```
 
 ### `pyaarlo location`
-Views and modifies location modes (e.g. Armed, Standby).
+Views and modifies location modes (e.g. Armed, Standby, Custom).
 
 ```bash
-# List locations, current active modes, and available modes
+# List locations, cached active modes, and available modes
 pyaarlo location list
 
-# Change location mode
+# Live query of active mode (and per-device custom modes when in Custom Mode)
+pyaarlo location get-mode --location "Home"
+pyaarlo location get-mode --json
+
+# Change location to a standard mode
 pyaarlo location set-mode "armHome"
 pyaarlo location set-mode "standby"
 pyaarlo location set-mode "armAway" --location "Home"
+
+# Switch location into Custom Mode
+pyaarlo location set-mode "custom" --location "Home"
 ```
+
+### `pyaarlo device`
+Inspects and modifies modes for individual base stations, SmartHubs, or standalone Wi-Fi devices in Custom Mode.
+
+```bash
+# Query live device mode and available custom modes
+pyaarlo device get-mode "Front Door Bell"
+pyaarlo device get-mode "Front Base" --json
+
+# Set mode on an individual device or SmartHub (requires Custom Mode to be active)
+pyaarlo device set-mode "Front Door Bell" "Home"
+pyaarlo device set-mode "Front Base" "armed"
+
+# Target a SmartHub when specifying an attached child camera
+pyaarlo device set-mode "Driveway Cam" "Home" --allow-hub
+```
+*Note:* In Arlo V3, cameras connected to a SmartHub share that SmartHub's active custom mode. Use `--allow-hub` or specify the SmartHub's name directly. Standalone Wi-Fi cameras and doorbells manage their own custom modes independently.
 
 ### `pyaarlo media`
 Lists and downloads recordings from Arlo Cloud Storage.

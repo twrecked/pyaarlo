@@ -110,11 +110,27 @@ print(light.brightness) # int
 ```python
 loc = arlo.locations[0]
 print(f"Current mode: {loc.mode}")
-print(f"Available modes: {loc.available_modes}")
+print(f"Is custom mode: {loc.is_custom_mode}")
+print(f"Available standard modes: {loc.available_modes}")
 
-# Change mode
+# Query live active mode and per-device custom mode mapping
+await loc.update_mode()
+if loc.is_custom_mode:
+    print(f"Per-device custom modes: {loc.active_custom_modes}")
+
+# Inspect custom modes defined for a specific device
+modes = loc.custom_modes_for_device(base.device_id)
+# e.g. {'armed': 'armed', 'disarmed': 'disarmed', 'Home': 'uuid-...'}
+
+# Change to standard location-wide mode
 await loc.set_mode("armHome")
 await loc.set_mode("standby")
+
+# Switch into Custom Mode
+await loc.set_mode("custom")
+
+# Set custom mode on a specific device within this location
+await loc.set_mode("Home", device_id=base.device_id)
 ```
 
 ### Cameras (`ArloCamera`)
@@ -136,16 +152,22 @@ print(f"Stream URL: {stream_url}")
 print(camera.is_streaming)   # bool
 print(camera.is_recording)   # bool
 print(camera.unseen_videos)  # int count
+
+# Mode inspection (delegates to controlling SmartHub or standalone device)
+print(camera.mode)
 ```
 
 ### Base Stations (`ArloBaseStation`)
 ```python
 base = arlo.base_stations[0]
 
-# Mode management (for V1/V2 traditional accounts)
+# Mode management
+# In V1/V2 accounts: controls traditional base station modes.
+# In V3 Custom Mode: sets this base station's / SmartHub's active custom mode.
+# When given a standard mode ('armAway', 'standby', 'armHome'), switches the whole location.
 print(f"Current mode: {base.mode}")
-print(f"Available modes: {base.available_modes}")
-await base.set_mode("armed")
+await base.set_mode("Home")     # Custom mode for this base
+await base.set_mode("armAway")  # Location-wide standard mode
 
 # Built-in Siren (on supported models, e.g. VMB4000, VMB4500)
 if base.has_capability("siren"):
