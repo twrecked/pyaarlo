@@ -1,3 +1,20 @@
+0.9.0-beta.7
+  - Modes: Added full support for V3 Custom Modes with per-device control, targeted
+    SmartHub and standalone gateway mode switching, and clean normalization of custom mode names
+    (fixes #235, with credit to @robertoash for #236).
+  - Modes: Location mode and individual device modes are tracked distinctly. In Custom Mode,
+    `location.mode` reports `custom` while each SmartHub or standalone device reports its
+    individual active custom mode.
+  - Modes: Base stations with custom modes can switch to location-wide standard modes
+    (`armAway`, `armHome`, `standby`) while strictly refusing invalid custom mode names.
+  - Modes: Stream event handlers parse `automation/activeMode` snapshots and ignore spurious
+    `states` noise packets reporting `activeMode: "unknown"`.
+  - CLI: Added `pyaarlo location get-mode` to query live active location and device modes
+    (with `--json` support).
+  - CLI: Added `pyaarlo device get-mode` and `pyaarlo device set-mode` to inspect and
+    safely set modes on individual devices or SmartHubs in Custom Mode (including `--allow-hub`
+    guidance for child cameras).
+
 0.9.0-beta.6
   - SIP/WebRTC: Use the built-in model list when Arlo omits `Streaming.SIPStreaming`.
     Explicit `true` or `false` still takes precedence. The CLI reports the same

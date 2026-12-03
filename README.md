@@ -7,11 +7,11 @@ An asynchronous Python library and command-line automation toolkit for Netgear/A
 
 ---
 
-> ### ⚠️ Alpha Release Notice (`v0.9.0-alpha.9`)
+> ### ⚠️ Beta Release Notice (`v0.9.0-beta`)
 >
 > **PyArlo v0.9 is a major rewrite transitioning the entire codebase from legacy synchronous threads to native Python `asyncio`.**
 >
-> **This is an active alpha release — please expect bugs, edge cases, and evolving APIs.**
+> **This is an active beta release — please test, report issues, and verify hardware compatibility.**
 >
 > *Note on Hardware Testing:* The maintainer does not own or have access to every Arlo hardware model (such as all generations of cameras, floodlights, doorbells, chimes, and SmartHubs) and cannot test every permutation. Community testing and feedback are essential to stabilizing this release!
 >
