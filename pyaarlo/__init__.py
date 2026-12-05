@@ -257,6 +257,7 @@ class PyArlo:
 
         # Build Arlo objects.
         await self._refresh_devices()
+        await self._refresh_capabilities()
         self._build_objects()
 
         # Save out unchanging stats!
@@ -554,7 +555,7 @@ class PyArlo:
     async def _refresh_capabilities(self):
         """Pre-fetch capabilities for all unique model/interfaceVersion pairs."""
         seen: set[tuple[str, Any]] = set()
-        for dev in getattr(self, "_devices", []):
+        for dev in getattr(self, "_devices", None) or []:
             mid = dev.get("modelId")
             iver = dev.get("interfaceVersion")
             if mid and iver is not None and (mid, iver) not in seen:
@@ -567,7 +568,6 @@ class PyArlo:
 
     async def _initial_refresh(self, wait: bool):
         self.debug(f"initial refresh, wait={wait}")
-        await self._refresh_capabilities()
         await self._refresh_bases(initial=True)
         await self._refresh_modes()
         await self._refresh_ambient_sensors()

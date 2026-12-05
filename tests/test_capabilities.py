@@ -1,6 +1,7 @@
 import asyncio
+import time
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 from pyaarlo.capabilities import (
     FALLBACK_SIP_STREAMING_MODELS,
@@ -393,3 +394,100 @@ class TestCapabilities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ArloTypes.can_be_own_base_station("VMC4041"))
         self.assertTrue(ShimTypes.can_be_own_base_station("VMC4041"))
         self.assertFalse(ArloTypes.can_be_own_base_station("VMC4030"))
+
+    def _make_setup_arlo(self, devices, get_mock):
+        from pyaarlo import PyArlo
+
+        arlo = PyArlo(
+            username="test",
+            password="pw",
+            save_state=False,
+            wait_for_initial_setup=False,
+            start_background=True,
+        )
+        arlo._core.st.load = AsyncMock()
+        arlo._core.be._logged_in = True
+        arlo._core.be.connect = AsyncMock()
+        arlo._core.be.start = AsyncMock()
+        arlo._core.be.devices = AsyncMock(return_value=devices)
+        arlo._core.be.get = get_mock
+        arlo._ping_bases = AsyncMock()
+        arlo._initial_refresh = AsyncMock()
+        arlo._core.tasks.run_now = MagicMock()
+        arlo._core.tasks.run_every = MagicMock()
+        return arlo
+
+    async def test_setup_refreshes_capabilities_before_build_objects(self):
+        chime_device = {
+            "deviceId": "CHIME-01-ID",
+            "deviceName": "Chime 2",
+            "deviceType": "chime",
+            "modelId": "AC2001A",
+            "interfaceVersion": "i001",
+            "parentId": "CHIME-01-ID",
+            "state": "provisioned",
+        }
+        chime_caps = {
+            "Capabilities": {
+                "ResourceTypes": ["Gateway", "Chime", "Siren"],
+                "Automation3.0": {"AutomationActions": {"sirenOn": {}, "sirenOff": {}}},
+            }
+        }
+        arlo = self._make_setup_arlo([chime_device], AsyncMock(return_value=chime_caps))
+
+        await arlo._setup()
+
+        arlo._core.be.get.assert_awaited_once()
+        self.assertIn("ac2001a", arlo._core.be.get.call_args.args[0])
+        self.assertEqual([b.device_id for b in arlo.base_stations], ["CHIME-01-ID"])
+        self.assertEqual([s.device_id for s in arlo.sirens], ["CHIME-01-ID"])
+        self.assertTrue(arlo.base_stations[0].has_capability(SIREN_STATE_KEY))
+        arlo._initial_refresh.assert_not_called()
+
+    async def test_setup_refreshes_expired_capabilities_before_build_objects(self):
+        chime_device = {
+            "deviceId": "CHIME-01-ID",
+            "deviceName": "Chime 2",
+            "deviceType": "chime",
+            "modelId": "AC2001A",
+            "interfaceVersion": "i001",
+            "parentId": "CHIME-01-ID",
+            "state": "provisioned",
+        }
+        chime_caps = {
+            "Capabilities": {
+                "ResourceTypes": ["Gateway", "Chime", "Siren"],
+                "Automation3.0": {"AutomationActions": {"sirenOn": {}, "sirenOff": {}}},
+            }
+        }
+        arlo = self._make_setup_arlo([chime_device], AsyncMock(return_value=chime_caps))
+        arlo._core.st.set(
+            ["ArloCapabilities", "ac2001a_i001"],
+            {"expires": time.time() - 60, "data": {}},
+        )
+
+        await arlo._setup()
+
+        arlo._core.be.get.assert_awaited_once()
+        self.assertEqual([b.device_id for b in arlo.base_stations], ["CHIME-01-ID"])
+        self.assertEqual([s.device_id for s in arlo.sirens], ["CHIME-01-ID"])
+        self.assertTrue(arlo.base_stations[0].has_capability(SIREN_STATE_KEY))
+
+    async def test_setup_handles_capability_fetch_error_gracefully(self):
+        camera_device = {
+            "deviceId": "CAM-01-ID",
+            "deviceName": "Front",
+            "deviceType": "camera",
+            "modelId": "VMC4030",
+            "interfaceVersion": "i001",
+            "parentId": "BASE-01-ID",
+            "state": "provisioned",
+        }
+        arlo = self._make_setup_arlo(
+            [camera_device],
+            AsyncMock(side_effect=RuntimeError("network error")),
+        )
+
+        await arlo._setup()
+
+        self.assertEqual([c.device_id for c in arlo.cameras], ["CAM-01-ID"])
