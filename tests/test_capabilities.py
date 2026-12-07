@@ -108,6 +108,21 @@ class TestCapabilities(unittest.IsolatedAsyncioTestCase):
         core = _FakeCore()
         self.assertFalse(supports_sip_streaming(core, "VMC3030", 1))
 
+    async def test_essential_3_xl_siren_and_spotlight_fallback(self) -> None:
+        core = _FakeCore({"Capabilities": {"ResourceTypes": ["Camera"]}})
+        model, version = "VMC3082A", "i004"
+
+        self.assertTrue(is_resource(core, model, version, "siren"))
+        self.assertTrue(supports_siren(core, model, version))
+        self.assertTrue(supports_spotlight(core, model, version))
+        self.assertFalse(supports_siren(core, "VMC3080A", version))
+        self.assertFalse(supports_spotlight(core, "VMC3080A", version))
+
+        await get_capabilities(core, model, version)
+        self.assertFalse(is_resource(core, model, version, "siren"))
+        self.assertFalse(supports_siren(core, model, version))
+        self.assertFalse(supports_spotlight(core, model, version))
+
     async def test_get_capabilities_fetches_and_caches(self):
         doc = {
             "Capabilities": {
@@ -395,7 +410,7 @@ class TestCapabilities(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ShimTypes.can_be_own_base_station("VMC4041"))
         self.assertFalse(ArloTypes.can_be_own_base_station("VMC4030"))
 
-    def _make_setup_arlo(self, devices, get_mock):
+    def _make_setup_arlo(self, devices, get_mock, *, start_background: bool = True):
         from pyaarlo import PyArlo
 
         arlo = PyArlo(
@@ -403,7 +418,7 @@ class TestCapabilities(unittest.IsolatedAsyncioTestCase):
             password="pw",
             save_state=False,
             wait_for_initial_setup=False,
-            start_background=True,
+            start_background=start_background,
         )
         arlo._core.st.load = AsyncMock()
         arlo._core.be._logged_in = True
@@ -443,6 +458,36 @@ class TestCapabilities(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([s.device_id for s in arlo.sirens], ["CHIME-01-ID"])
         self.assertTrue(arlo.base_stations[0].has_capability(SIREN_STATE_KEY))
         arlo._initial_refresh.assert_not_called()
+
+    async def test_setup_discovers_dynamic_camera_controls_without_events(self) -> None:
+        model, version = "VMC9999", "i004"
+        device = {
+            "deviceId": "CAM-01-ID",
+            "deviceName": "Front",
+            "deviceType": "camera",
+            "modelId": model,
+            "interfaceVersion": version,
+            "state": "provisioned",
+        }
+        doc = {
+            "Capabilities": {
+                "ResourceTypes": ["Camera", "Siren"],
+                "Spotlight": {"spotLightMode": {"default": "auto"}},
+            }
+        }
+        get_mock = AsyncMock(return_value=doc)
+        arlo = self._make_setup_arlo([device], get_mock, start_background=False)
+        self.assertFalse(static_camera_supports(model, SIREN_STATE_KEY))
+        self.assertFalse(static_camera_supports(model, SPOTLIGHT_KEY))
+
+        await arlo._setup()
+
+        get_mock.assert_awaited_once_with(
+            "/resources/capabilities/vmc9999/vmc9999_i004.json", raw=True
+        )
+        self.assertEqual([light.name for light in arlo.lights], ["Front Spotlight"])
+        self.assertEqual([siren.name for siren in arlo.sirens], ["Front Siren"])
+        arlo._core.be.start.assert_not_awaited()
 
     async def test_setup_refreshes_expired_capabilities_before_build_objects(self):
         chime_device = {

@@ -506,6 +506,8 @@ def static_camera_supports(
     """Legacy hardcoded model list checks for camera capabilities."""
     if model_id is None:
         return False
+    if model_id == "VMC3082A" and cap in (SIREN_STATE_KEY, SPOTLIGHT_KEY):
+        return True
     if cap in (SIP_STREAMING_KEY,):
         return model_id.upper().startswith(
             tuple(m.upper() for m in FALLBACK_SIP_STREAMING_MODELS)
