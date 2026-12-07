@@ -7,4 +7,5 @@ curl_cffi>=0.5.10
 paho-mqtt
 cryptography
 python-slugify
+platformdirs>=3.0
 aiohttp>=3.9.0

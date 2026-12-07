@@ -491,3 +491,8 @@ class TestCapabilities(unittest.IsolatedAsyncioTestCase):
         await arlo._setup()
 
         self.assertEqual([c.device_id for c in arlo.cameras], ["CAM-01-ID"])
+
+    async def test_slow_refresh_schedules_capability_refresh(self):
+        arlo = self._make_setup_arlo([], AsyncMock())
+        await arlo._slow_refresh()
+        arlo._core.tasks.run_now.assert_any_call(arlo._refresh_capabilities)

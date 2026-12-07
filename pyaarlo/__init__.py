@@ -549,6 +549,7 @@ class PyArlo:
 
     async def _slow_refresh(self):
         self.vdebug("slow refresh")
+        self._core.tasks.run_now(self._refresh_capabilities)
         self._core.tasks.run_now(self._refresh_bases, initial=False)
         self._core.tasks.run_now(self._refresh_ambient_sensors)
 
