@@ -1,3 +1,13 @@
+0.9.0-beta.8
+  - Capabilities: Prime dynamic capabilities before `_build_objects()` during startup so
+    devices relying on cloud capability documents (such as Arlo Chime 2 AC2001A) are not
+    omitted when the 24h TTL cache expires (fixes #239, #240).
+  - Capabilities: Refresh expired capability documents during periodic housekeeping
+    so long-running sessions don't have to fall back to the built-in model list.
+  - Capabilities: Add built-in siren and spotlight detection for the Arlo Essential 3 XL
+    (VMC3082A) when the cloud capability document is unavailable (#241).
+  - Packaging: Added `platformdirs>=3.0` to `requirements.txt` matching package metadata.
+
 0.9.0-beta.7
   - Modes: Added full support for V3 Custom Modes with per-device control, targeted
     SmartHub and standalone gateway mode switching, and clean normalization of custom mode names
