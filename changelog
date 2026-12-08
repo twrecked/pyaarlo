@@ -1,3 +1,9 @@
+Unreleased
+  - Sensors: Restore `waterState` support and wet/dry updates for the Arlo All-in-One
+    Sensor (MS1001), enabling Home Assistant's moisture binary sensor (#243).
+  - Documentation: Add a reference table of observed Arlo models and interface IDs
+    in `docs/device-interfaces.md`.
+
 0.9.0-beta.8
   - Capabilities: Prime dynamic capabilities before `_build_objects()` during startup so
     devices relying on cloud capability documents (such as Arlo Chime 2 AC2001A) are not
