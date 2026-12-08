@@ -1509,3 +1509,37 @@ async def test_v3_sanitized_stream_event_lifecycle(core_factory, objs):
     assert bell.mode == "standby"
 
 
+
+
+@pytest.mark.asyncio
+async def test_sensor_water_state(core_factory, objs):
+    from pyaarlo.sensor import ArloSensor
+    from pyaarlo.constant import WATER_STATE_KEY
+
+    core = core_factory()
+    sensor_data = {
+        "deviceId": "SENSOR-LEAK-01",
+        "deviceName": "Leak Sensor",
+        "deviceType": "sensors",
+        "modelId": "MS1001",
+        "parentId": "HUB-01",
+        "properties": {WATER_STATE_KEY: False},
+    }
+    sensor = ArloSensor("Leak Sensor", core, objs, sensor_data)
+
+    # Capability is advertised so hass-aarlo creates the moisture sensor.
+    assert sensor.has_capability(WATER_STATE_KEY) is True
+    assert sensor.is_wet is False
+
+    # Leak events from the hub update the state.
+    sensor._event_handler("sensors/SENSOR-LEAK-01", {
+        "action": "is",
+        "properties": {WATER_STATE_KEY: True},
+    })
+    assert sensor.is_wet is True
+
+    sensor._event_handler("sensors/SENSOR-LEAK-01", {
+        "action": "is",
+        "properties": {WATER_STATE_KEY: False},
+    })
+    assert sensor.is_wet is False

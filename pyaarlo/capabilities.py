@@ -63,6 +63,7 @@ from .constant import (
     SPOTLIGHT_KEY,
     TAMPER_STATE_KEY,
     TEMPERATURE_KEY,
+    WATER_STATE_KEY,
     CAPABILITIES_PATH_FORMAT,
     SIP_STREAMING_KEY,
     SIP_PUSH_TO_TALK_KEY,
@@ -903,7 +904,7 @@ class ArloCapabilities:
     @staticmethod
     def check_sensor_supports(_sensor: ArloSensor, cap: str) -> bool:
         if cap in (ALS_STATE_KEY, BATTERY_KEY, CONTACT_STATE_KEY, MOTION_DETECTED_KEY,
-                   TAMPER_STATE_KEY, TEMPERATURE_KEY):
+                   TAMPER_STATE_KEY, TEMPERATURE_KEY, WATER_STATE_KEY):
             return True
         return False
 
