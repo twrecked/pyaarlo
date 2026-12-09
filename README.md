@@ -339,6 +339,7 @@ If troubleshooting unexpected Arlo web changes:
 - [CLI Reference Guide](docs/cli.md) — Complete manual for `pyaarlo`, `pyaarlo-monitor`, and `pyaarlo-utils`.
 - [Python API Reference](docs/api.md) — Asynchronous API documentation, classes, and lifecycle options.
 - [Legacy v0.8 Documentation](docs/README_v8.md) — Preserved synchronous v0.8 documentation.
+- [v0.9.0-beta.9 Release Notes](docs/RELEASE_NOTES_v0.9.0-beta.9.md) — Water sensor fix and device interface reference.
 - [v0.9.0-beta.8 Release Notes](docs/RELEASE_NOTES_v0.9.0-beta.8.md) — Device discovery fixes, periodic capability refresh, and Essential 3 XL fallback support.
 - [v0.9.0-beta.7 Release Notes](docs/RELEASE_NOTES_v0.9.0-beta.7.md) — V3 Custom Mode per-device control, mode query CLI, and event snapshot updates.
 - [v0.9.0-alpha.9 Release Notes](docs/RELEASE_NOTES_v0.9.0-alpha.9.md) — Dynamic capability document parsing, static fallbacks, and expanded capabilities CLI diagnostics.
