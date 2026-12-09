@@ -1,4 +1,4 @@
-Unreleased
+0.9.0-beta.9
   - Sensors: Restore `waterState` support and wet/dry updates for the Arlo All-in-One
     Sensor (MS1001), enabling Home Assistant's moisture binary sensor (#243).
   - Documentation: Add a reference table of observed Arlo models and interface IDs
