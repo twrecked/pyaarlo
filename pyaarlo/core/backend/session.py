@@ -450,6 +450,7 @@ class ArloSession:
             authpost=False,
             cookies=None,
             retry_401=True,
+            on_error: Callable[[dict[str, Any]], bool] | None = None,
     ):
         if params is None:
             params = {}
@@ -568,6 +569,7 @@ class ArloSession:
                             authpost=authpost,
                             cookies=cookies,
                             retry_401=False,
+                            on_error=on_error,
                         )
             return r.status_code if r.status_code != 200 else 500, None
 
@@ -590,6 +592,7 @@ class ArloSession:
                             authpost=authpost,
                             cookies=cookies,
                             retry_401=False,
+                            on_error=on_error,
                         )
             return r.status_code, None
 
@@ -622,10 +625,14 @@ class ArloSession:
                                 authpost=authpost,
                                 cookies=cookies,
                                 retry_401=False,
+                                on_error=on_error,
                             )
                 # don't warn on untrusted errors, they just mean we need to log in
                 if body["meta"].get("error") not in AUTH_UNTRUSTED_ERRORS:
-                    self._log.warning("error in new response=" + str(body))
+                    if on_error is not None and on_error(body):
+                        self._log.debug("error in new response=" + str(body))
+                    else:
+                        self._log.warning("error in new response=" + str(body))
                 return meta_code, body["meta"]["message"]
 
         # Original response type
@@ -636,7 +643,10 @@ class ArloSession:
                 # success, but no data so fake empty data
                 return 200, {}
             else:
-                self._log.warning("error in response=" + str(body))
+                if on_error is not None and on_error(body):
+                    self._log.debug("error in response=" + str(body))
+                else:
+                    self._log.warning("error in response=" + str(body))
 
         return 500, None
 
@@ -653,6 +663,7 @@ class ArloSession:
             authpost=False,
             cookies=None,
             retry_401=True,
+            on_error: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[int, Any]:
         if headers is None:
             headers = {}
@@ -682,6 +693,7 @@ class ArloSession:
                 authpost=authpost,
                 cookies=cookies,
                 retry_401=retry_401,
+                on_error=on_error,
             )
         finally:
             if is_tracked:
@@ -703,9 +715,10 @@ class ArloSession:
             authpost=False,
             cookies=None,
             retry_401=True,
+            on_error: Callable[[dict[str, Any]], bool] | None = None,
     ):
         code, body = await self.request_tuple(path=path, method=method, params=params, headers=headers,
-                                              stream=stream, raw=raw, timeout=timeout, host=host, authpost=authpost, cookies=cookies, retry_401=retry_401)
+                                              stream=stream, raw=raw, timeout=timeout, host=host, authpost=authpost, cookies=cookies, retry_401=retry_401, on_error=on_error)
         return body if code == 200 else None
 
 

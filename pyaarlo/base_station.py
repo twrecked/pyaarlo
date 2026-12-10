@@ -2,6 +2,7 @@ import asyncio
 import pprint
 import time
 from datetime import datetime, timedelta
+from typing import Any
 
 from .constant import (
     AUTOMATION_PATH,
@@ -42,6 +43,7 @@ class ArloBaseStation(ArloDevice):
         self._schedules = None
         self._last_update = 0
         self._ratls = None
+        self._offline_warned: bool = False
 
     def _id_to_name(self, mode_id):
         return self._load([MODE_ID_TO_NAME_KEY, mode_id], None)
@@ -554,6 +556,30 @@ class ArloBaseStation(ArloDevice):
         ):
             self.debug("RESTART didnt send")
 
+    def _handle_ping_error(self, body: dict[str, Any]) -> bool:
+        """Handle ping error responses, suppressing repeated offline warnings."""
+        raw_data = body.get("data")
+        data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+        err_code = data.get("error")
+        err_msg = str(data.get("message", "")).lower()
+
+        raw_meta = body.get("meta")
+        if err_code is None and isinstance(raw_meta, dict):
+            err_code = raw_meta.get("error", raw_meta.get("code"))
+            err_msg = str(raw_meta.get("message", "")).lower()
+
+        is_offline = (
+            str(err_code) == "2059"
+            or "device is offline" in err_msg
+            or "2059" in err_msg
+        )
+        if is_offline:
+            if not self._offline_warned:
+                self._offline_warned = True
+                return False
+            return True
+        return False
+
     async def _ping_and_check_reply(self):
         body = {
             "action": "set",
@@ -566,10 +592,12 @@ class ArloBaseStation(ArloDevice):
                 device_id=self.device_id,
                 xcloud_id=self.xcloud_id,
                 body=body,
-                wait_for="response"
+                wait_for="response",
+                on_error=self._handle_ping_error,
         ) is None:
             self._save_and_do_callbacks(CONNECTION_KEY, "unavailable")
         else:
+            self._offline_warned = False
             self._save_and_do_callbacks(CONNECTION_KEY, "available")
 
     async def ping(self):
