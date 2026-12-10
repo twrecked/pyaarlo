@@ -1288,7 +1288,14 @@ class ArloBackEnd:
         """
         return self._session_connection() and await self._session_v3_details()
 
-    async def _notify(self, device_id, xcloud_id, body, trans_id=None):
+    async def _notify(
+        self,
+        device_id,
+        xcloud_id,
+        body,
+        trans_id=None,
+        on_error: Callable[[dict[str, Any]], bool] | None = None,
+    ):
         if trans_id is None:
             trans_id = self.gen_trans_id()
 
@@ -1302,7 +1309,8 @@ class ArloBackEnd:
             body,
             headers={
                 "xcloudId": xcloud_id
-            }
+            },
+            on_error=on_error,
         )
 
         if response is None:
@@ -1401,7 +1409,15 @@ class ArloBackEnd:
         if logout:
             await self.put(LOGOUT_PATH)
 
-    async def notify(self, device_id, xcloud_id, body, timeout=None, wait_for=None):
+    async def notify(
+        self,
+        device_id,
+        xcloud_id,
+        body,
+        timeout=None,
+        wait_for=None,
+        on_error: Callable[[dict[str, Any]], bool] | None = None,
+    ):
         """Send in a notification.
 
         Notifications are Arlo's way of getting stuff done - turn on a light, change base station mode,
@@ -1422,6 +1438,8 @@ class ArloBackEnd:
         :param body: notification message
         :param timeout: how long to wait for response before failing, only applied if `wait_for` is `event`.
         :param wait_for: what to wait for, either `None`, `event`, `response` or `nothing`.
+        :param on_error: optional callback receiving response body dict to customize error logging.
+                         If it returns True, the error is logged as debug instead of warning.
         :return: either a response packet or an event packet
         """
         if wait_for is None:
@@ -1433,14 +1451,20 @@ class ArloBackEnd:
         if wait_for == "event":
             self._vdebug("notify+event running")
             tid = self._req.start_transaction()
-            await self._notify(device_id, xcloud_id, body=body, trans_id=tid)
+            await self._notify(device_id, xcloud_id, body=body, trans_id=tid, on_error=on_error)
             return await self._req.wait_for_transaction(tid, timeout)
         elif wait_for == "response":
             self._vdebug("notify+response running")
-            return await self._notify(device_id, xcloud_id, body=body)
+            return await self._notify(device_id, xcloud_id, body=body, on_error=on_error)
         else:
             self._vdebug("notify+sent")
-            self._tasks.run_now(self._notify, device_id=device_id, xcloud_id=xcloud_id, body=body)
+            self._tasks.run_now(
+                self._notify,
+                device_id=device_id,
+                xcloud_id=xcloud_id,
+                body=body,
+                on_error=on_error,
+            )
 
     async def get(
             self,
@@ -1492,7 +1516,8 @@ class ArloBackEnd:
             raw=False,
             timeout=None,
             tid=None,
-            wait_for="response"
+            wait_for="response",
+            on_error: Callable[[dict[str, Any]], bool] | None = None,
     ):
         if wait_for is None:
             if self._cfg.inline_mode and self._cfg.start_background:
@@ -1505,15 +1530,15 @@ class ArloBackEnd:
             if tid is None:
                 tid = list(params.keys())[0]
             tid = self._req.start_transaction(tid)
-            await self._req.request(path, "POST", params, headers, False, raw, timeout)
+            await self._req.request(path, "POST", params, headers, False, raw, timeout, on_error=on_error)
             return await self._req.wait_for_transaction(tid, timeout)
         if wait_for == "response":
             self._vdebug("post+response running")
-            return await self._req.request(path, "POST", params, headers, False, raw, timeout)
+            return await self._req.request(path, "POST", params, headers, False, raw, timeout, on_error=on_error)
         else:
             self._vdebug("post sent")
             self._tasks.run_now(
-                self._req.request, path=path, method="POST", params=params, headers=headers, stream=False, raw=raw, timeout=timeout
+                self._req.request, path=path, method="POST", params=params, headers=headers, stream=False, raw=raw, timeout=timeout, on_error=on_error
             )
 
     @property
@@ -1556,6 +1581,7 @@ class ArloBackEnd:
         raw: bool = False,
         timeout: int | float | None = None,
         host: str | None = None,
+        on_error: Callable[[dict[str, Any]], bool] | None = None,
     ) -> tuple[int, Any]:
         """Post and return (http_status, body) without event wait handling."""
         return await self._req.request_tuple(
@@ -1567,6 +1593,7 @@ class ArloBackEnd:
             raw=raw,
             timeout=timeout,
             host=host,
+            on_error=on_error,
         )
 
     async def get_intelligence_events(

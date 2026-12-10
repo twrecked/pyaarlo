@@ -1,3 +1,8 @@
+Unreleased
+  - Base Station: Deduplicate repeated `2059 Device is offline` warnings from periodic
+    base station pings. Log the initial offline response as a warning and subsequent
+    responses at debug level until the device recovers.
+
 0.9.0-beta.9
   - Sensors: Restore `waterState` support and wet/dry updates for the Arlo All-in-One
     Sensor (MS1001), enabling Home Assistant's moisture binary sensor (#243).
