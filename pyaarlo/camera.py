@@ -360,9 +360,25 @@ class ArloCamera(ArloChildDevice):
         async with self._stream_lock:
             return await self._start_stream_locked(starting_for, user_agent)
 
+    def _joins_running_stream(self, starting_for):
+        """Should this request join a stream we did not start?
+
+        Arlo's own recording, or a live view on another client, counts as a "remote"
+        local user, but we never had its URL. A live view asks Arlo for that running
+        stream ("get"), which starts nothing. Starting a user stream instead would end
+        Arlo's recording when it connects (#151). Snapshot and recording requests do not
+        join: they wait for a user stream of their own, which joining never starts.
+        """
+        if starting_for != "streaming" or self._stream_url is not None:
+            return False
+        return self.has_remote_user("recording") or self.has_remote_user("streaming")
+
     async def _start_stream_locked(self, starting_for, user_agent=None):
         # Already streaming. Update sub-activity as needed.
         if self.has_any_local_users:
+            if self._joins_running_stream(starting_for):
+                if await self._get_stream_url_locked(starting_for, user_agent) is None:
+                    return None
             self._local_users.add(starting_for)
             self._dump_activities("_start_stream")
             return self._stream_url

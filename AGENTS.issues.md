@@ -27,6 +27,7 @@ This file serves as a persistent diagnostic cache and troubleshooting knowledge 
    - [4.2 Snapshot Fails with Error 2503 Due to Active Stream Contention](#42-snapshot-fails-with-error-2503-due-to-active-stream-contention)
    - [4.3 RTSPS vs. DASH Session Negotiation Failures (AVD2001A / AVD4001A)](#43-rtsps-vs-dash-session-negotiation-failures-avd2001a--avd4001a)
    - [4.4 SmartHub Direct Local Storage Access (RaTLS) Port Failure](#44-smarthub-direct-local-storage-access-ratls-port-failure)
+   - [4.6 No Stream URL While Arlo Records or Another Client Streams](#46-no-stream-url-while-arlo-records-or-another-client-streams)
 5. [Configuration & Home Assistant OS Environment](#5-configuration--home-assistant-os-environment)
    - [5.1 Fragile Host & Broker Overrides in `aarlo.yaml` (`host`, `auth_host`, `mqtt_host`)](#51-fragile-host--broker-overrides-in-aarloyaml-host-auth_host-mqtt_host)
    - [5.2 Entity IDs with Special Characters (Umlauts, Accents, Hyphens)](#52-entity-ids-with-special-characters-umlauts-accents-hyphens)
@@ -267,6 +268,17 @@ This file serves as a persistent diagnostic cache and troubleshooting knowledge 
 * **Related Issues**: `pyaarlo#191`
 
 ---
+
+### 4.6 No Stream URL While Arlo Records or Another Client Streams
+* **Symptoms & Signatures**:
+  * While a camera records a motion clip, `get_stream()` returns `None` without contacting Arlo, so hass-aarlo's `stream_source()` and `aarlo_stream_url` get no stream. It works again once the camera goes idle. Seen on an AVD4001B video doorbell.
+* **Root Cause**:
+  * On `alertStreamActive` (Arlo's own recording), or `userStreamActive` that this client did not request (another client's live view), the camera adds a remote user and a local `"remote"` user. `_start_stream_locked()` then took its already-streaming path and returned the cached `_stream_url`, which is `None` for a stream this client never fetched.
+  * Dropping the `"remote"` user is not a fix: `get_stream()` would then send `startUserStream`, and Arlo ends its recording when the new user stream connects.
+* **Resolution**:
+  * A live-view request (`"streaming"`) with no cached URL asks Arlo for the running stream (`action: "get"`) under the stream lock. This starts nothing, so the recording continues. Snapshot and recording requests do not join, because they wait for a user stream of their own.
+  * `_mark_as_idle()` clears the users and the cached URL when the camera goes idle.
+* **Related Issues**: `pyaarlo#151`, `hass-aarlo#900`
 
 ## 5. Configuration & Home Assistant OS Environment
 
