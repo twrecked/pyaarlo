@@ -55,6 +55,8 @@ from .constant import (
     SNAPSHOT_KEY,
     SPOTLIGHT_BRIGHTNESS_KEY,
     SPOTLIGHT_KEY,
+    PAN_KEY,
+    TILT_KEY,
     STREAM_SNAPSHOT_KEY,
     STREAM_SNAPSHOT_PATH,
     STREAM_START_PATH,
@@ -1057,6 +1059,44 @@ class ArloCamera(ArloChildDevice):
         """Fetch and refresh the cloud capability document for this camera."""
         from .capabilities import get_capabilities
         return await get_capabilities(self._core, self.model_id, self.interface_version)
+
+    async def _async_ptz_notify(self, action: str, properties: dict[str, Any]) -> bool:
+        """Return whether the cloud accepted the command, not motor completion."""
+        gateway = self if self.parent_id == self.device_id else self.base_station
+        if gateway is None or gateway.device_id != self.parent_id:
+            return False
+        transaction = await self._core.be.notify(
+            device_id=gateway.device_id,
+            xcloud_id=gateway.xcloud_id,
+            body={
+                "action": action,
+                "resource": f"{self.resource_id}/ptz",
+                "publishResponse": True,
+                "properties": properties,
+            },
+            wait_for="response",
+        )
+        return bool(transaction)
+
+    async def async_ptz_relative_move(self, pan: float, tilt: float) -> bool:
+        """Move by normalized offsets; positive values move right and up."""
+        for value, axis in ((pan, PAN_KEY), (tilt, TILT_KEY)):
+            if type(value) not in (float, int) or not -1 <= value <= 1:
+                raise ValueError("PTZ offsets must be between -1 and 1")
+            if value and not self.has_capability(axis):
+                raise ValueError(f"Camera does not support {axis}")
+        if not pan and not tilt:
+            raise ValueError("Specify a nonzero pan or tilt offset")
+        return await self._async_ptz_notify(
+            "relativeMove",
+            {"panTiltSpaces": {"translationGenericSpace": {"x": pan, "y": tilt}}},
+        )
+
+    async def async_ptz_home(self) -> bool:
+        """Return a motorized camera to its saved home position."""
+        if not (self.has_capability(PAN_KEY) or self.has_capability(TILT_KEY)):
+            raise ValueError("Camera does not support pan or tilt")
+        return await self._async_ptz_notify("gotoHomePosition", {})
 
     async def get_sip_info(self) -> dict[str, Any]:
         """Opens SIP/WebRTC signaling for this camera and returns its ICE servers.

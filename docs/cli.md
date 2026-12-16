@@ -266,6 +266,11 @@ Interacts with cameras.
 # Request a new snapshot from camera(s)
 pyaarlo camera snapshot "Front Door Bell"
 
+# Motorized cameras: move one step (default 0.05) or return home
+pyaarlo camera ptz "Garden" right
+pyaarlo camera ptz "Garden" up --distance 0.1
+pyaarlo camera ptz "Garden" home
+
 # Obtain live stream URL
 pyaarlo camera stream "Driveway"
 
