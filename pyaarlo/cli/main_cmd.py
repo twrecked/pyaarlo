@@ -2112,6 +2112,8 @@ def list_cmd(cli_ctx: CLIContext, item: str, compact: bool) -> None:
                     click.echo(f"  Type:          {d.get('type')}")
                     click.echo(f"  Device ID:     {d.get('id')}")
                     click.echo(f"  Model:         {d.get('model_id')}")
+                    interface = d.get("interface_version")
+                    click.echo(f"  Interface:     {interface if interface is not None else '—'}")
                     click.echo(f"  Serial Number: {d.get('serial_number')}")
                     click.echo(f"  Access:        {access_str}")
 
