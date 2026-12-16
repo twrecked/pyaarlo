@@ -1543,3 +1543,179 @@ async def test_sensor_water_state(core_factory, objs):
         "properties": {WATER_STATE_KEY: False},
     })
     assert sensor.is_wet is False
+
+
+@pytest.mark.asyncio
+async def test_v3_custom_modes_empty_name_parsing(core_factory, objs):
+    """Empty display name on armed or disarmed identifiers must not misclassify modes (issue #1210)."""
+    from pyaarlo.location import ArloLocation, CUSTOM_MODE_UUID_KEY
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+
+    location = ArloLocation(core, objs, {
+        "locationId": "loc-uuid-1",
+        "locationName": "Home",
+        "gatewayDeviceIds": ["CAM-1", "CAM-2"],
+    }, user=True)
+
+    # CAM-1: armed returned first with empty name
+    # CAM-2: disarmed returned first with default sentinel, armed with empty name
+    location._parse_custom_modes({
+        "CAM-1": {
+            "armed": {"name": ""},
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "uuid-cam1-night": {"name": "Night"},
+        },
+        "CAM-2": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": ""},
+            "uuid-cam2-yard": {"name": "Yard"},
+        },
+    })
+
+    for dev in ("CAM-1", "CAM-2"):
+        assert location._custom_uuid_for_device(dev, "armed") == "armed"
+        assert location._custom_uuid_for_device(dev, "disarmed") == "disarmed"
+        assert location._uuid_to_custom_name(dev, "armed") == "armed"
+        assert location._uuid_to_custom_name(dev, "disarmed") == "disarmed"
+
+    modes_1 = location.custom_modes_for_device("CAM-1")
+    assert modes_1 == {"armed": "armed", "disarmed": "disarmed", "Night": "uuid-cam1-night"}
+
+    modes_2 = location.custom_modes_for_device("CAM-2")
+    assert modes_2 == {"armed": "armed", "disarmed": "disarmed", "Yard": "uuid-cam2-yard"}
+
+
+@pytest.mark.asyncio
+async def test_v3_custom_modes_recovers_from_corrupted_cached_mapping(core_factory, objs):
+    """Corrupted persistent cache (disarmed mapped to armed) is healed automatically (issue #1210)."""
+    from pyaarlo.location import ArloLocation, CUSTOM_MODE_UUID_KEY
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+
+    location = ArloLocation(core, objs, {
+        "locationId": "loc-uuid-1",
+        "locationName": "Home",
+        "gatewayDeviceIds": ["CAM-1"],
+    }, user=True)
+
+    # Simulate corrupted cache as reported in issue #1210
+    location._save([CUSTOM_MODE_UUID_KEY, "CAM-1", "disarmed"], "armed")
+    location._save([CUSTOM_MODE_UUID_KEY, "CAM-1", "armed"], "armed")
+    location._save([CUSTOM_MODE_UUID_KEY, "CAM-1", "Home"], "uuid-cam1-home")
+
+    # Defensive translation must prioritize explicit identifiers even before cache cleanup
+    assert location._uuid_to_custom_name("CAM-1", "armed") == "armed"
+    assert location._uuid_to_custom_name("CAM-1", "disarmed") == "disarmed"
+    assert location._custom_uuid_for_device("CAM-1", "armed") == "armed"
+    assert location._custom_uuid_for_device("CAM-1", "disarmed") == "disarmed"
+    assert location._custom_uuid_for_device("CAM-1", "Home") == "uuid-cam1-home"
+
+    # Re-parsing device definitions repairs persistent storage
+    location._parse_custom_modes({
+        "CAM-1": {
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+            "armed": {"name": ""},
+            "uuid-cam1-home": {"name": "Home"},
+        },
+    })
+
+    stored = dict(location._load_matching([CUSTOM_MODE_UUID_KEY, "CAM-1", "*"]))
+    # Ensure keys format: '<location_name>/customModeUuid/CAM-1/<name>'
+    stored_names_to_uuids = {k.split("/")[-1]: v for k, v in stored.items()}
+    assert stored_names_to_uuids == {
+        "disarmed": "disarmed",
+        "armed": "armed",
+        "Home": "uuid-cam1-home",
+    }
+
+
+@pytest.mark.asyncio
+async def test_v3_custom_modes_empty_name_set_and_event_integration(core_factory, objs):
+    """Full arm/disarm and stream event cycle with empty mode display names (issue #1210)."""
+    from unittest.mock import AsyncMock
+    from pyaarlo.base_station import ArloBaseStation
+    from pyaarlo.constant import MODE_KEY
+    from pyaarlo.location import ArloLocation, AUTOMATION_ACTIVE_MODE, CUSTOM_MODE_SENTINEL
+
+    core = core_factory()
+    core.cfg._kw["mode_api"] = "v3"
+    core.be.put = AsyncMock(return_value={"revision": 100})
+
+    loc_id = "loc-test-v3-1210"
+    location = ArloLocation(core, objs, {
+        "locationId": loc_id,
+        "locationName": "Home",
+        "gatewayDeviceIds": ["CAM-1", "CAM-2"],
+    }, user=True)
+    location._save_and_do_callbacks(MODE_KEY, CUSTOM_MODE_SENTINEL)
+
+    # Register custom modes where CAM-1 has empty armed name
+    location._parse_custom_modes({
+        "CAM-1": {
+            "armed": {"name": ""},
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+        },
+        "CAM-2": {
+            "armed": {"name": "__DEFAULT_ARMED__"},
+            "disarmed": {"name": "__DEFAULT_DISARMED__"},
+        },
+    })
+
+    cam1 = ArloBaseStation("Camera 1", core, objs, {
+        "deviceId": "CAM-1",
+        "deviceName": "Camera 1",
+        "deviceType": "camera",
+        "modelId": "VMC4040P",
+    })
+    cam2 = ArloBaseStation("Camera 2", core, objs, {
+        "deviceId": "CAM-2",
+        "deviceName": "Camera 2",
+        "deviceType": "camera",
+        "modelId": "VMC4040P",
+    })
+    cam1._save_and_do_callbacks(MODE_KEY, "disarmed")
+    cam2._save_and_do_callbacks(MODE_KEY, "disarmed")
+
+    objs.locations = [location]
+    objs.base_stations = [cam1, cam2]
+
+    # Arm Camera 1
+    await cam1.set_mode("armed")
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "custom", "custom": {"CAM-1": "armed"}}
+    assert cam1.mode == "armed"
+    assert cam2.mode == "disarmed"
+
+    # Stream event confirms Camera 1 is armed
+    location._event_handler(AUTOMATION_ACTIVE_MODE, {
+        "resource": "automation/activeMode",
+        "locationId": loc_id,
+        "action": "is",
+        "properties": {
+            "schemaVersion": 1,
+            "properties": {
+                "mode": "custom",
+                "custom": {
+                    "CAM-1": "armed",
+                    "CAM-2": "disarmed",
+                },
+            },
+            "revision": 101,
+        },
+    })
+    # Must remain armed, never revert to disarmed
+    assert cam1.mode == "armed"
+    assert cam2.mode == "disarmed"
+
+    # Disarm Camera 1
+    core.be.put.reset_mock()
+    await cam1.set_mode("disarmed")
+    assert core.be.put.called
+    params = core.be.put.call_args.kwargs["params"]
+    assert params == {"mode": "custom", "custom": {"CAM-1": "disarmed"}}
+    assert cam1.mode == "disarmed"
+    assert cam2.mode == "disarmed"

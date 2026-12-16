@@ -71,16 +71,34 @@ class ArloLocation(ArloObject):
 
         Returns the UUID string, or None if not found.
         """
+        mode_lower = mode_name_or_uuid.lower()
+
+        # Check if the device has custom modes configured
+        has_custom_modes = False
+        for _ in self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]):
+            has_custom_modes = True
+            break
+
+        if not has_custom_modes:
+            return None
+
+        # Prioritize explicit default identifiers for devices with custom modes
+        if mode_lower == "armed":
+            return "armed"
+        if mode_lower == "disarmed":
+            return "disarmed"
+
         # Try exact lookup first
         uuid = self._load([CUSTOM_MODE_UUID_KEY, device_id, mode_name_or_uuid], None)
-        if uuid is not None:
+        if uuid is not None and uuid not in ("armed", "disarmed"):
             return uuid
 
-        mode_lower = mode_name_or_uuid.lower()
         # Case-insensitive name match
         for key, stored_uuid in self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]):
             mode_name = key.split("/")[-1]
             if mode_name.lower() == mode_lower:
+                if stored_uuid in ("armed", "disarmed") and stored_uuid != mode_lower:
+                    continue
                 return stored_uuid
 
         # Direct UUID match in the stored map
@@ -92,6 +110,11 @@ class ArloLocation(ArloObject):
 
     def _uuid_to_custom_name(self, device_id, uuid):
         """Resolve a UUID to the custom mode name for a given device_id."""
+        if uuid == "armed":
+            return "armed"
+        if uuid == "disarmed":
+            return "disarmed"
+
         candidates: list[str] = []
         for key, stored_uuid in self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]):
             if stored_uuid and stored_uuid == uuid:
@@ -101,11 +124,6 @@ class ArloLocation(ArloObject):
         for c in candidates:
             if not c.startswith("__DEFAULT_"):
                 return c
-
-        if uuid == "armed":
-            return "armed"
-        if uuid == "disarmed":
-            return "disarmed"
 
         if candidates:
             first = candidates[0]
@@ -125,16 +143,31 @@ class ArloLocation(ArloObject):
             self._core.st.unset(self._to_storage_key([CUSTOM_MODE_UUID_KEY, device_id, "__DEFAULT_ARMED__"]))
             self._core.st.unset(self._to_storage_key([CUSTOM_MODE_UUID_KEY, device_id, "__DEFAULT_DISARMED__"]))
 
+            # Clean conflicting or corrupted default mode mappings in persistent cache
+            for key, stored_uuid in self._load_matching([CUSTOM_MODE_UUID_KEY, device_id, "*"]):
+                mode_key_name = key.split("/")[-1]
+                if (
+                    (mode_key_name == "disarmed" and stored_uuid != "disarmed")
+                    or (mode_key_name == "armed" and stored_uuid != "armed")
+                    or (stored_uuid == "armed" and mode_key_name != "armed")
+                    or (stored_uuid == "disarmed" and mode_key_name != "disarmed")
+                ):
+                    self._core.st.unset(key)
+
             for uuid, mode_data in modes.items():
                 if not isinstance(mode_data, dict):
                     continue
                 name = mode_data.get("name", "")
-                # Normalize sentinel and default names
-                if name in ("", "__DEFAULT_DISARMED__") or name.lower() == "disarmed" or uuid == "disarmed":
-                    name = "disarmed"
-                elif name in ("__DEFAULT_ARMED__",) or name.lower() == "armed" or uuid == "armed":
+                # Prioritize explicit armed/disarmed identifiers over display names
+                if uuid == "armed":
                     name = "armed"
-                elif name.startswith("__DEFAULT_"):
+                elif uuid == "disarmed":
+                    name = "disarmed"
+                elif name in ("__DEFAULT_ARMED__",) or name.lower() == "armed":
+                    name = "armed"
+                elif name in ("__DEFAULT_DISARMED__",) or name.lower() == "disarmed":
+                    name = "disarmed"
+                elif name.startswith("__DEFAULT_") or not name:
                     name = uuid
                 if not name:
                     continue
@@ -278,10 +311,12 @@ class ArloLocation(ArloObject):
                 continue
             raw_name = key.split("/")[-1]
             uuid_str = str(uuid)
-            if raw_name in ("__DEFAULT_ARMED__", "armed") or uuid_str == "armed":
+            if uuid_str == "armed" or raw_name in ("__DEFAULT_ARMED__", "armed"):
                 name = "armed"
-            elif raw_name in ("__DEFAULT_DISARMED__", "disarmed") or uuid_str == "disarmed":
+                uuid_str = "armed"
+            elif uuid_str == "disarmed" or raw_name in ("__DEFAULT_DISARMED__", "disarmed"):
                 name = "disarmed"
+                uuid_str = "disarmed"
             elif raw_name.startswith("__DEFAULT_"):
                 name = uuid_str
             else:
@@ -289,6 +324,9 @@ class ArloLocation(ArloObject):
 
             if name not in modes or raw_name.startswith("__DEFAULT_"):
                 modes[name] = uuid_str
+        if modes:
+            modes.setdefault("armed", "armed")
+            modes.setdefault("disarmed", "disarmed")
         return modes
 
     def active_custom_mode(self, device_id: str) -> str | None:
