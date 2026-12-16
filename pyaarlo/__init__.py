@@ -44,7 +44,7 @@ from .capabilities import ArloTypes, is_resource, supports_spotlight, supports_f
 from .utils import time_to_arlotime
 
 
-__version__ = "0.9.0-beta.9"
+__version__ = "0.9.0-beta.10"
 
 
 class FeedMetadataError(Exception):
@@ -1149,7 +1149,6 @@ class PyArlo:
     def vdebug(self, msg: str) -> None:
         if self._core.log is not None:
             self._core.log.vdebug(msg)
-
 
 
 
