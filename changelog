@@ -1,12 +1,13 @@
-Unreleased
-  - Modes: Prioritize explicit `armed` and `disarmed` identifiers during V3 custom mode
-    parsing so devices returning empty mode names are not misclassified as disarmed,
-    defensively guard reverse name translation and outgoing command targets, and heal
-    conflicting or corrupted default mode mappings in the persistent cache
-    (twrecked/hass-aarlo#1210).
+0.9.0-beta.10
+  - Cameras: Add single-step pan and tilt controls and return to home through the
+    Python API and `pyaarlo camera ptz` CLI. Detect supported axes from the camera's
+    capability document (#247, twrecked/hass-aarlo#1209).
+  - Modes: Use explicit `armed` and `disarmed` IDs when reading and setting V3 custom
+    modes, even when names are empty. Repair conflicting default mode mappings in
+    the persistent cache (#248, twrecked/hass-aarlo#1210).
   - Base Station: Deduplicate repeated `2059 Device is offline` warnings from periodic
     base station pings. Log the initial offline response as a warning and subsequent
-    responses at debug level until the device recovers.
+    responses at debug level until the device recovers (#246).
 
 0.9.0-beta.9
   - Sensors: Restore `waterState` support and wet/dry updates for the Arlo All-in-One
