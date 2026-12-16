@@ -61,6 +61,8 @@ from .constant import (
     SILENT_MODE_KEY,
     SIREN_STATE_KEY,
     SPOTLIGHT_KEY,
+    PAN_KEY,
+    TILT_KEY,
     TAMPER_STATE_KEY,
     TEMPERATURE_KEY,
     WATER_STATE_KEY,
@@ -466,6 +468,12 @@ def dynamic_camera_supports(
     """
     if not doc or "Capabilities" not in doc:
         return None
+
+    if cap in (PAN_KEY, TILT_KEY):
+        # SIPStreaming.panTiltZoom also appears on fixed cameras.
+        caps = doc.get("Capabilities")
+        ptz = caps.get("PanTiltZoom") if isinstance(caps, dict) else None
+        return isinstance(ptz, dict) and ptz.get(cap) is True
 
     if cap == MOTION_DETECTED_KEY:
         return eval_doc_motion_detection(doc)

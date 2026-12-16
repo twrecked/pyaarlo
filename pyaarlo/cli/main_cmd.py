@@ -1209,6 +1209,38 @@ def camera() -> None:
     pass
 
 
+@camera.command("ptz")
+@click.argument("target")
+@click.argument("direction", type=click.Choice(["left", "right", "up", "down", "home"]))
+@click.option("--distance", default=0.05, type=click.FloatRange(0, 1, min_open=True))
+@click.pass_obj
+def camera_ptz(cli_ctx: CLIContext, target: str, direction: str, distance: float) -> None:
+    """Move a camera one step or return it to its home position."""
+    async def _move() -> int:
+        arlo = await create_pyarlo(cli_ctx.config, wait_for_setup=True)
+        try:
+            matched, _ = resolve_devices(arlo.cameras, [target])
+            if len(matched) != 1:
+                raise click.ClickException("Specify exactly one camera by name or ID")
+            cam = matched[0]
+            if direction == "home":
+                accepted = await cam.async_ptz_home()
+            else:
+                pan = {"left": -distance, "right": distance}.get(direction, 0.0)
+                tilt = {"up": distance, "down": -distance}.get(direction, 0.0)
+                accepted = await cam.async_ptz_relative_move(pan, tilt)
+            if not accepted:
+                raise click.ClickException("PTZ command failed")
+            click.echo(f"[{cam.name}] PTZ command accepted")
+            return 0
+        except ValueError as err:
+            raise click.ClickException(str(err)) from err
+        finally:
+            await arlo.stop(logout=False)
+
+    run_async_cli(cli_ctx, _move())
+
+
 @camera.command("snapshot")
 @click.argument("targets", nargs=-1, required=True)
 @click.pass_obj
@@ -2117,6 +2149,7 @@ def capabilities_cmd(cli_ctx: CLIContext, target_or_model: str, version: str | N
             import json
             from ..capabilities import (
                 get_capabilities,
+                dynamic_camera_supports,
                 eval_doc_motion_detection,
                 eval_doc_audio_detection,
                 eval_doc_siren,
@@ -2134,6 +2167,8 @@ def capabilities_cmd(cli_ctx: CLIContext, target_or_model: str, version: str | N
             )
             from ..constant import (
                 MOTION_DETECTED_KEY,
+                PAN_KEY,
+                TILT_KEY,
                 AUDIO_DETECTED_KEY,
                 SIREN_STATE_KEY,
                 SPOTLIGHT_KEY,
@@ -2167,6 +2202,8 @@ def capabilities_cmd(cli_ctx: CLIContext, target_or_model: str, version: str | N
 
             click.echo(f"\nCalculated capabilities:")
             items = [
+                ("Pan", bool(dynamic_camera_supports(doc, PAN_KEY)), False),
+                ("Tilt", bool(dynamic_camera_supports(doc, TILT_KEY)), False),
                 ("Motion Detection", eval_doc_motion_detection(doc) if doc else static_camera_supports(model, MOTION_DETECTED_KEY, device_type), static_camera_supports(model, MOTION_DETECTED_KEY, device_type)),
                 ("Audio Detection", eval_doc_audio_detection(doc) if doc else static_camera_supports(model, AUDIO_DETECTED_KEY, device_type), static_camera_supports(model, AUDIO_DETECTED_KEY, device_type)),
                 ("Siren", eval_doc_siren(doc) if doc else static_camera_supports(model, SIREN_STATE_KEY, device_type), static_camera_supports(model, SIREN_STATE_KEY, device_type)),
