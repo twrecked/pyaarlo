@@ -600,6 +600,7 @@ def test_pyaarlo_list_access_display():
                 "id": "DEV-1",
                 "type": "camera",
                 "model_id": "VMC4041P",
+                "interface_version": "i003",
                 "serial_number": "SN1",
                 "is_shared": False,
                 "has_access_rights": True,
@@ -625,6 +626,8 @@ def test_pyaarlo_list_access_display():
             res = runner.invoke(pyaarlo_cli, ["list", "devices"])
             assert res.exit_code == 0
             assert "Access:        Owner" in res.output
+            assert "Interface:     i003" in res.output
+            assert "Interface:     —" in res.output  # Older cache entry
             assert "Access:        Shared (GUEST - Restricted: No Access Rights ⚠️)" in res.output
 
             # 2. Compact list
@@ -731,4 +734,3 @@ def test_pyaarlo_location_and_device_mode_cli():
         res_inv = runner.invoke(pyaarlo_cli, ["device", "set-mode", "SmartHub", "night_mode"])
         assert res_inv.exit_code == 1
         assert "is not a valid custom mode" in res_inv.output
-

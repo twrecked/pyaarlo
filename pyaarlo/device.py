@@ -82,9 +82,14 @@ class ArloDevice(ArloObject):
         return self._attrs.get("modelId", None)
 
     @property
-    def interface_version(self) -> int:
-        """Returns the device interface version."""
-        return self._attrs.get("interfaceVersion", 0)
+    def interface_version(self) -> str | int | None:
+        """Return the reported interface ID, preserving prefixes and leading zeros."""
+        version = self._attrs.get("interfaceVersion")
+        if isinstance(version, str) and version.strip():
+            return version
+        if type(version) is int:
+            return version
+        return None
 
     @property
     def hw_version(self):
