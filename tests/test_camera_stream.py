@@ -100,6 +100,131 @@ async def test_idle_snapshot_does_not_start_stream(camera):
 
 
 @pytest.mark.asyncio
+async def test_remote_snapshot_stream_waits_for_completion(camera):
+    camera._remote_users.add("snapshot")
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/live"}
+    camera._core.cfg.remote_snapshot_timeout = 1.0
+
+    task = asyncio.create_task(camera.get_stream())
+    await asyncio.sleep(0.01)
+    assert not task.done()
+    camera._core.be.post.assert_not_called()
+
+    # Remote snapshot finishes
+    await camera._stop_snapshot()
+    result = await task
+    assert result == "rtsps://example.invalid/live"
+    camera._core.be.post.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_remote_snapshot_stream_wait_times_out(camera):
+    camera._remote_users.add("snapshot")
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/live"}
+    camera._core.cfg.remote_snapshot_timeout = 0.05
+
+    result = await camera.get_stream()
+    assert result is None
+    camera._core.be.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_local_snapshot_request_during_remote_wait_aborts_stream(camera):
+    camera._remote_users.add("snapshot")
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/live"}
+    camera._core.cfg.remote_snapshot_timeout = 1.0
+
+    task = asyncio.create_task(camera.get_stream())
+    await asyncio.sleep(0.01)
+    assert not task.done()
+
+    # User initiates explicit snapshot
+    camera._user_requests.add("snapshot")
+    camera._stream_state_event.set()
+
+    result = await task
+    assert result is None
+    camera._core.be.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stop_snapshot_awaits_stream_cleanup_only_when_owned(camera):
+    camera._objs.base_stations = [
+        MagicMock(device_id=camera.parent_id, xcloud_id="test-xcloud")
+    ]
+    camera._core.be.notify = AsyncMock()
+
+    # Case 1: Snapshot does not own local stream
+    camera._user_requests.add("snapshot")
+    await camera._stop_snapshot()
+    assert not camera.has_user_request("snapshot")
+    camera._core.be.notify.assert_not_awaited()
+
+    # Case 2: Snapshot owns local stream, no other users
+    camera._user_requests.add("snapshot")
+    camera._local_users.add("snapshot")
+    await camera._stop_snapshot()
+    assert not camera.has_user_request("snapshot")
+    assert not camera.has_local_user("snapshot")
+    camera._core.be.notify.assert_awaited_once()
+
+    # Case 3: Snapshot owns stream, but another user is active
+    camera._core.be.notify.reset_mock()
+    camera._user_requests.add("snapshot")
+    camera._local_users.add("snapshot")
+    camera._local_users.add("streaming")
+    await camera._stop_snapshot()
+    assert not camera.has_user_request("snapshot")
+    assert not camera.has_local_user("snapshot")
+    assert camera.has_local_user("streaming")
+    camera._core.be.notify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_stream_ignores_unowned_activity(camera):
+    camera._objs.base_stations = [
+        MagicMock(device_id=camera.parent_id, xcloud_id="test-xcloud")
+    ]
+    camera._core.be.notify = AsyncMock()
+
+    # Stopping for an activity not in _local_users is a no-op
+    await camera._stop_stream(stopping_for="snapshot")
+    camera._core.be.notify.assert_not_awaited()
+
+    # If streaming is active, stopping for snapshot leaves streaming alone
+    camera._local_users.add("streaming")
+    await camera._stop_stream(stopping_for="snapshot")
+    assert camera.has_local_user("streaming")
+    camera._core.be.notify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_image_from_snapshot_awaits_stop_snapshot(camera, monkeypatch):
+    import datetime
+    camera._save_and_do_callbacks = MagicMock()
+    camera._core.cfg.last_format = "%Y-%m-%d %H:%M:%S"
+    mock_img = b"fake-jpeg"
+    mock_date = datetime.datetime.now(datetime.timezone.utc)
+
+    async def mock_http_get_img(url, ignore_date):
+        return mock_img, mock_date
+
+    monkeypatch.setattr("pyaarlo.camera.http_get_img_async", mock_http_get_img)
+    camera._user_requests.add("snapshot")
+    camera._local_users.add("snapshot")
+    camera._objs.base_stations = [
+        MagicMock(device_id=camera.parent_id, xcloud_id="test-xcloud")
+    ]
+    camera._core.be.notify = AsyncMock()
+
+    await camera._update_image_from_snapshot()
+
+    assert not camera.has_user_request("snapshot")
+    assert not camera.has_local_user("snapshot")
+    camera._core.be.notify.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_backend_event_can_run_during_start(camera):
     entered = asyncio.Event()
     release = asyncio.Event()

@@ -240,6 +240,7 @@ LAST_IMAGE_KEY = "presignedLastImageUrl"
 LAST_RECORDING_KEY = "presignedLastRecordingUrl"
 SNAPSHOT_KEY = "presignedFullFrameSnapshotUrl"
 STREAM_SNAPSHOT_KEY = "presignedContentUrl"
+DEFAULT_REMOTE_SNAPSHOT_TIMEOUT = 3.0
 XCLOUD_ID_KEY = "xCloudId"
 
 LAST_VIDEO_CREATED_KEY = "lastCaptureVideoCreated"
