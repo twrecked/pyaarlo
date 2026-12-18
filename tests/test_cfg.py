@@ -222,6 +222,7 @@ def test_cfg_numeric_and_boolean_coercion(log):
         refresh_devices_every="2",
         refresh_modes_every="5",
         snapshot_timeout="50",
+        remote_snapshot_timeout="4.5",
         tfa_delay="2",
         tfa_retries="5",
         tfa_timeout="4",
@@ -241,6 +242,7 @@ def test_cfg_numeric_and_boolean_coercion(log):
     assert cfg.refresh_devices_every == 2 * 60 * 60
     assert cfg.refresh_modes_every == 5 * 60
     assert cfg.snapshot_timeout == 50
+    assert cfg.remote_snapshot_timeout == 4.5
     assert cfg.tfa_delay == 2
     assert cfg.tfa_retries == 5
     assert cfg.tfa_timeout == 4
@@ -266,6 +268,11 @@ async def test_task_manager_string_delay_coercion(log):
     tm.stop()
 
 
+
+
+def test_remote_snapshot_timeout_defaults(log):
+    cfg = ArloCfg(log)
+    assert cfg.remote_snapshot_timeout == 3.0
 
 
 def test_discouraged_host_overrides_warn():

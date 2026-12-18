@@ -17,6 +17,7 @@ from .constant import (
     BRIGHTNESS_KEY,
     CAPTURED_TODAY_KEY,
     CRY_DETECTION_KEY,
+    DEFAULT_REMOTE_SNAPSHOT_TIMEOUT,
     FLIP_KEY,
     FLOODLIGHT_BRIGHTNESS1_KEY,
     FLOODLIGHT_BRIGHTNESS2_KEY,
@@ -232,7 +233,7 @@ class ArloCamera(ArloChildDevice):
             self.debug(f"updating snapshot for {self.name} ({date_str})")
             self._save_and_do_callbacks(LAST_IMAGE_SRC_KEY, "snapshot/" + date_str)
             self._save_and_do_callbacks(LAST_IMAGE_DATA_KEY, img)
-            self._stop_snapshot()
+            await self._stop_snapshot()
         else:
             date_str = date.strftime(self._core.cfg.last_format)
             self.vdebug(f"ignoring snapshot for {self.name} ({date_str})")
@@ -254,20 +255,24 @@ class ArloCamera(ArloChildDevice):
             self.debug("turning recent OFF for " + self._name)
             self._do_callbacks(RECENT_ACTIVITY_KEY, False)
 
-    def _stop_snapshot(self):
+    async def _stop_snapshot(self) -> None:
         # Signal to anybody waiting.
+        had_remote = "snapshot" in self._remote_users
+        had_request = self.has_user_request("snapshot")
         self._remote_users.discard("snapshot")
-        if not self.has_user_request("snapshot"):
-            return
         self._user_requests.discard("snapshot")
+
+        if not had_remote and not had_request:
+            return
+
         self._dump_activities("_stop_snapshot")
         self._stream_state_event.set()
         # Clear the event so the next wait will pause
         self._stream_state_event.clear()
 
         # Stop based on how we were started.
-        if not self.is_taking_idle_snapshot:
-            self._stop_stream(stopping_for="snapshot")
+        if self.has_local_user("snapshot"):
+            await self._stop_stream(stopping_for="snapshot")
 
         # Signal stop.
         self.debug("snapshot finished, re-signal real state")
@@ -356,6 +361,21 @@ class ArloCamera(ArloChildDevice):
         self._stream_url = stream_url
         return stream_url
 
+    async def _wait_for_remote_snapshot(self, timeout: float = DEFAULT_REMOTE_SNAPSHOT_TIMEOUT) -> None:
+        async def _wait_loop() -> None:
+            while (
+                self.is_taking_idle_snapshot
+                and self.has_remote_user("snapshot")
+                and not self.has_user_request("snapshot")
+            ):
+                self._stream_state_event.clear()
+                await self._stream_state_event.wait()
+
+        try:
+            await asyncio.wait_for(_wait_loop(), timeout=timeout)
+        except asyncio.TimeoutError:
+            self.debug("timed out waiting for remote snapshot")
+
     async def _start_stream(self, starting_for, user_agent=None):
         async with self._stream_lock:
             return await self._start_stream_locked(starting_for, user_agent)
@@ -366,6 +386,22 @@ class ArloCamera(ArloChildDevice):
             self._local_users.add(starting_for)
             self._dump_activities("_start_stream")
             return self._stream_url
+
+        # Allow short remote motion snapshots to finish.
+        timeout = getattr(self._core.cfg, "remote_snapshot_timeout", DEFAULT_REMOTE_SNAPSHOT_TIMEOUT)
+        try:
+            timeout_val = float(timeout)
+        except (TypeError, ValueError):
+            timeout_val = DEFAULT_REMOTE_SNAPSHOT_TIMEOUT
+
+        if (
+            timeout_val > 0
+            and self.is_taking_idle_snapshot
+            and self.has_remote_user("snapshot")
+            and not self.has_user_request("snapshot")
+        ):
+            self.debug("waiting for remote snapshot to complete")
+            await self._wait_for_remote_snapshot(timeout_val)
 
         # We can't start a stream if we are doing a straight snapshot.
         if self.is_taking_idle_snapshot:
@@ -404,6 +440,8 @@ class ArloCamera(ArloChildDevice):
         return stream_url
 
     async def _stop_stream(self, stopping_for="streaming"):
+        if not self.has_local_user(stopping_for):
+            return
         self._local_users.discard(stopping_for)
         self._dump_activities("_stop_stream")
         if self.has_any_local_users:
