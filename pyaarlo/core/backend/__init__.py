@@ -594,10 +594,16 @@ class ArloBackEnd:
 
     @staticmethod
     def _tfa_finish_error(code: int, body: Any) -> str:
-        if "too many requests" in str(body or "").lower():
+        message = str(body or "").lower()
+        if "too many requests" in message:
             return (
                 f"login failed: finish failed: {code} - {body}: Arlo is rate limiting sign-ins for this account; "
                 "stop retrying and wait (about 24 hours) before logging in again, every attempt extends the wait"
+            )
+        if "maximum permitted time" in message:
+            return (
+                f"login failed: finish failed: {code} - {body}: Arlo's authentication challenge timed out on their servers; "
+                "the push notification must be approved on your mobile device within ~120 seconds"
             )
         return f"login failed: finish failed: {code} - {body}"
 

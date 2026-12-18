@@ -1,4 +1,7 @@
 Unreleased
+  - Authentication: Reduce default PUSH 2FA approval timeout from 300 to 120 seconds
+    to align with Arlo Cloud's server-side challenge expiration window, and clarify
+    server timeout errors when approval lapses (twrecked/hass-aarlo#1209).
   - Devices: Preserve reported interface IDs, return None for missing IDs, and
     show the interface alongside the model in detailed CLI device listings.
 

@@ -111,6 +111,8 @@ class FakeArloAuth:
             return _ok(self._full_token())
         if self.push_answer == "deny":
             return _err(400, 9239, "Push verification failed")
+        if self.push_answer == "lapsed":
+            return _err(400, 9238, "Maximum permitted time for authentication has lapsed")
         return _err(400, 9233, "Authentication is not finished yet")
 
     def _pair(self, request):
@@ -133,7 +135,7 @@ def _backend(tmp_path, **kwargs):
 def test_cfg_push_defaults():
     cfg = ArloCfg(ArloLogger())
     assert cfg.tfa_factor_id is None
-    assert cfg.tfa_push_timeout == 300
+    assert cfg.tfa_push_timeout == 120
     assert cfg.tfa_push_poll == 5
 
 
@@ -245,6 +247,19 @@ async def test_push_times_out(tmp_path):
 
     assert not be.is_connected
     assert "not approved within" in log.last_error
+
+
+@pytest.mark.asyncio
+async def test_push_server_challenge_lapsed_stops_at_once(tmp_path):
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as rsps:
+        fake = FakeArloAuth(rsps, push_pending=1, push_answer="lapsed")
+        be, log = _backend(tmp_path, tfa="push", tfa_push_timeout=60)
+        await be.connect()
+
+    assert not be.is_connected
+    assert len(fake.finished) == 2
+    assert "timed out on their servers" in log.last_error
+    assert "within ~120 seconds" in log.last_error
 
 
 @pytest.mark.asyncio

@@ -68,7 +68,7 @@ TFA_RETRIES = 5
 # How long to wait, in seconds, for the user to approve a push notification,
 # and how often to check. The Arlo web app allows five minutes and polls every
 # five seconds.
-TFA_PUSH_TIMEOUT = 300
+TFA_PUSH_TIMEOUT = 120
 
 # finishAuth errors seen while waiting for a push. 9233 means "not finished
 # yet", keep polling. 9239 (PUSH_VERIFICATION_FAILURE in the my.arlo.com

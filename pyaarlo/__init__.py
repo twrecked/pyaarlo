@@ -139,7 +139,7 @@ class PyArlo:
       than one factor of the same type, two phones for example. A `PUSH` factor always gets the
       phone approval flow, whatever `tfa` says.
     * **tfa_nickname** - Match the factor with this nickname. Only used when `tfa_factor_id` is unset.
-    * **tfa_push_timeout** - How long, in seconds, to wait for a push to be approved. Default 300,
+    * **tfa_push_timeout** - How long, in seconds, to wait for a push to be approved. Default 120,
       what the Arlo web app allows.
     * **tfa_push_poll** - How often, in seconds, to check whether a push was approved. Default 5.
     * **cipher_list** - Set if your IMAP server is using less secure ciphers.
