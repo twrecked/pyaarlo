@@ -365,3 +365,131 @@ async def test_recording_uses_only_an_associated_location_zone(
     fallback = "UTC" if expected == "UTC" else None
     assert await camera.start_recording(30, fallback_timezone=fallback) == camera._stream_url
     assert core.be.post_with_status.await_args.kwargs["params"]["olsonTimeZone"] == expected
+
+
+def report_activity(camera, activity):
+    """Arlo reports an activity this client did not request."""
+    camera._event_handler(camera.resource_id, {"properties": {"activityState": activity}})
+
+
+def stream_requests(camera):
+    """What each stream request asked Arlo for: "get", or the activity it set."""
+    requests = []
+    for call in camera._core.be.post.call_args_list:
+        body = call.args[1]
+        requests.append("get" if body["action"] == "get" else body["properties"]["activityState"])
+    return requests
+
+
+# Arlo's own recording, and a live view on another client.
+SOMEONE_ELSES_STREAM = ["alertStreamActive", "userStreamActive"]
+
+
+@pytest.mark.parametrize("activity", SOMEONE_ELSES_STREAM)
+@pytest.mark.parametrize("method", ["get_stream", "start_stream"])
+@pytest.mark.asyncio
+async def test_live_view_joins_a_stream_someone_else_started(camera, activity, method):
+    report_activity(camera, activity)
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/running"}
+
+    # The join happens under the stream lock; a timeout makes a deadlock fail, not hang.
+    url = await asyncio.wait_for(getattr(camera, method)(), timeout=1)
+    assert url == "rtsps://example.invalid/running"
+    assert stream_requests(camera) == ["get"]
+    assert camera.has_local_user("streaming")
+    assert camera.has_local_user("remote")
+
+
+@pytest.mark.asyncio
+async def test_joined_stream_is_shared_without_another_request(camera):
+    report_activity(camera, "alertStreamActive")
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/running"}
+
+    assert await camera.get_stream() == await camera.get_stream()
+    assert stream_requests(camera) == ["get"]
+
+
+@pytest.mark.asyncio
+async def test_nothing_to_join_never_starts_a_stream_during_a_recording(camera):
+    report_activity(camera, "alertStreamActive")
+    camera._core.be.post.return_value = None
+
+    assert await camera.get_stream() is None
+    assert await camera.get_stream() is None
+    assert stream_requests(camera) == ["get", "get"]
+    assert not camera.has_local_user("streaming")
+    assert camera.has_local_user("remote")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_live_views_join_with_one_request(camera):
+    report_activity(camera, "alertStreamActive")
+    entered, release, second_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def response(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return {"url": "rtsp://example.invalid/running"}
+
+    async def second_request():
+        second_entered.set()
+        return await camera.get_stream()
+
+    camera._core.be.post.side_effect = response
+    first = asyncio.create_task(camera.get_stream())
+    await asyncio.wait_for(entered.wait(), timeout=1)  # the join must ask Arlo
+    second = asyncio.create_task(second_request())
+    await second_entered.wait()
+    assert not second.done()
+
+    release.set()
+    assert await first == await second == "rtsps://example.invalid/running"
+    assert stream_requests(camera) == ["get"]
+
+
+@pytest.mark.asyncio
+async def test_stopping_a_joined_live_view_leaves_the_recording_running(camera):
+    report_activity(camera, "alertStreamActive")
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/running"}
+    camera._core.be.notify = AsyncMock()
+    await camera.get_stream()
+
+    await camera.stop_stream()
+    camera._core.be.notify.assert_not_awaited()
+    assert camera.has_local_user("remote")
+
+
+@pytest.mark.asyncio
+async def test_idle_ends_the_join_and_the_next_live_view_starts_its_own_stream(camera):
+    report_activity(camera, "alertStreamActive")
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/running"}
+    await camera.get_stream()
+
+    report_activity(camera, "idle")
+    assert not camera.has_any_local_users
+    assert not camera.has_any_remote_users
+
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/own"}
+    assert await camera.get_stream() == "rtsps://example.invalid/own"
+    assert stream_requests(camera) == ["get", "startUserStream"]
+
+
+@pytest.mark.asyncio
+async def test_our_own_stream_reported_by_arlo_is_not_joined_again(camera):
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/own"}
+    assert await camera.get_stream() == "rtsps://example.invalid/own"
+    # Arlo reports our user stream as active; it is not someone else's to join.
+    report_activity(camera, "userStreamActive")
+
+    assert await camera.get_stream() == "rtsps://example.invalid/own"
+    assert stream_requests(camera) == ["startUserStream"]
+
+
+@pytest.mark.parametrize("method", ["start_snapshot_stream", "start_recording_stream"])
+@pytest.mark.asyncio
+async def test_snapshot_and_recording_streams_do_not_join(camera, method):
+    report_activity(camera, "alertStreamActive")
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/running"}
+
+    assert await getattr(camera, method)() is None
+    camera._core.be.post.assert_not_called()
