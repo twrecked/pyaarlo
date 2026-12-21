@@ -1,4 +1,6 @@
 Unreleased
+  - Backend: Guard stream stop in `_event_reconnect()` to prevent `NoneType` errors
+    when session reauthentication occurs before the event stream is established.
   - Feed: Introduce `ArloFeed` subsystem managing Arlo Feed API operations, recognition
     label caching and resolution, automatic caption lookup and retries, and recording
     matching with `lastCaptureVideoCaption`, `lastCaptureVideoPeople`, `lastCaptureVideoVehicles`,

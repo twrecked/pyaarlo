@@ -362,7 +362,8 @@ class ArloBackEnd:
         self._debug("event re-connected")
 
     async def _event_reconnect(self):
-        await self._event.stream.stop()
+        if self._event.stream is not None:
+            await self._event.stream.stop()
 
     async def _scheduled_token_renewal(self):
         self._debug("scheduled token renewal: starting graceful session rotation")

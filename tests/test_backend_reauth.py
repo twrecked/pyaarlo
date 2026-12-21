@@ -365,6 +365,16 @@ async def test_session_cancel_transactions(session_and_backend):
 
 
 @pytest.mark.asyncio
+async def test_event_reconnect_when_stream_is_none(session_and_backend):
+    _, backend = session_and_backend
+    backend._event = MagicMock()
+    backend._event.stream = None
+
+    # Must not raise AttributeError: 'NoneType' object has no attribute 'stop'
+    await backend._event_reconnect()
+
+
+@pytest.mark.asyncio
 async def test_session_signal_transaction_resource_matching(session_and_backend):
     session, _ = session_and_backend
     # Regex pattern transaction
