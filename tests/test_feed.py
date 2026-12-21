@@ -320,6 +320,7 @@ async def test_camera_smart_features_and_feed_skips_unsupported():
     camera = MagicMock()
     camera.device_id = "cam-nocap-1"
     camera.has_ai_captions = False
+    camera.has_recognition = False
     objs.cameras.append(camera)
 
     feed.enable_captions(True)

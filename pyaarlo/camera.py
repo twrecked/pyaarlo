@@ -177,6 +177,9 @@ class ArloCamera(ArloChildDevice):
                 self._save_and_do_callbacks(LAST_VIDEO_THUMBNAIL_URL_KEY, videos[0].thumbnail_url)
                 self._save_and_do_callbacks(LAST_VIDEO_OBJECT_TYPE, videos[0].object_type)
                 self._save_and_do_callbacks(LAST_VIDEO_OBJECT_REGION, videos[0].object_region)
+                self._save_and_do_callbacks(LAST_VIDEO_CAPTION_KEY, None)
+                self._save_and_do_callbacks(LAST_VIDEO_PEOPLE_KEY, [])
+                self._save_and_do_callbacks(LAST_VIDEO_VEHICLES_KEY, [])
 
         # Tell anyone listening about the new capture and how it affects things.
         self._save_and_do_callbacks(CAPTURED_TODAY_KEY, captured_today)
@@ -721,12 +724,14 @@ class ArloCamera(ArloChildDevice):
         return self._load(LAST_VIDEO_VEHICLES_KEY, [])
 
     @property
-    def smart_features(self) -> dict[str, Any]:
-        """Return videoFeatures dictionary for this camera from subscription features."""
-        all_features = self._core.st.get(["ARLO", SMART_FEATURES_KEY], default={})
+    def smart_features(self) -> dict[str, Any] | None:
+        """Return videoFeatures dictionary for this camera from subscription features, or None if not loaded."""
+        all_features = self._core.st.get(["ARLO", SMART_FEATURES_KEY], default=None)
+        if all_features is None:
+            return None
         if isinstance(all_features, dict):
             for key, val in all_features.items():
-                if self.device_id in key and isinstance(val, dict):
+                if (key == self.device_id or key.endswith(f"_{self.device_id}")) and isinstance(val, dict):
                     smart = val.get("smartFeatures", {})
                     if isinstance(smart, dict):
                         vf = smart.get("videoFeatures", {})
@@ -738,7 +743,7 @@ class ArloCamera(ArloChildDevice):
     def has_ai_captions(self) -> bool:
         """Returns True if camera supports and has AI event captions enabled."""
         vf = self.smart_features
-        if not vf:
+        if vf is None:
             return True
         return bool(vf.get("aiCaptions", False))
 
@@ -746,7 +751,7 @@ class ArloCamera(ArloChildDevice):
     def has_vehicle_recognition(self) -> bool:
         """Returns True if camera supports and has vehicle recognition enabled."""
         vf = self.smart_features
-        if not vf:
+        if vf is None:
             return True
         return bool(vf.get("vehicleRecognition", False))
 
@@ -754,9 +759,14 @@ class ArloCamera(ArloChildDevice):
     def has_face_recognition(self) -> bool:
         """Returns True if camera supports and has face recognition enabled."""
         vf = self.smart_features
-        if not vf:
+        if vf is None:
             return True
         return bool(vf.get("faceRecognition", False))
+
+    @property
+    def has_recognition(self) -> bool:
+        """Returns True if camera supports vehicle or face recognition."""
+        return self.has_vehicle_recognition or self.has_face_recognition
 
     def last_n_videos(self, count):
         """Returns the last count video objects describing the last captured videos.

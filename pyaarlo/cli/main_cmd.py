@@ -2019,6 +2019,11 @@ def feed_captions_cmd(
                 created_str = str(created)
                 if created_str == initial_created.get(cam.device_id):
                     return
+                if len(recording_times) > 50:
+                    cutoff = time.monotonic() - 600
+                    for k, t in list(recording_times.items()):
+                        if t < cutoff:
+                            recording_times.pop(k, None)
                 recording_times[(cam.device_id, created_str)] = time.monotonic()
                 now_str = datetime.datetime.now().strftime("%H:%M:%S")
                 if json_output:

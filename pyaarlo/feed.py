@@ -227,6 +227,7 @@ class ArloFeed:
         self._captions: dict[str, ArloFeedItem] = {}
         self._watched_cameras: set[str] = set()
         self._unauthorized_labels: set[str] = set()
+        self._active_jobs: dict[tuple[str, str], str] = {}
         self._failing: bool = False
 
     @property
@@ -236,10 +237,16 @@ class ArloFeed:
     def enable_captions(self, enabled: bool = True) -> None:
         """Enable or disable automatic caption and recognition lookups."""
         turned_on = enabled and not self._enabled
+        turned_off = not enabled and self._enabled
         self._enabled = enabled
         if turned_on:
             self.watch_cameras()
             self._core.tasks.run_now(self._initial_captions_setup)
+        elif turned_off:
+            for job_id in list(self._active_jobs.values()):
+                self._core.tasks.cancel(job_id)
+            self._active_jobs.clear()
+            self._active_lookups.clear()
 
     async def _initial_captions_setup(self) -> None:
         try:
@@ -251,7 +258,11 @@ class ArloFeed:
 
         # Perform initial single lookup for current last recording of each camera
         for camera in self._objs.cameras:
-            if not getattr(camera, "has_ai_captions", True):
+            has_feed_features = (
+                getattr(camera, "has_ai_captions", True)
+                or getattr(camera, "has_recognition", True)
+            )
+            if not has_feed_features:
                 continue
             created = camera.attribute(LAST_VIDEO_CREATED_KEY)
             start = _recording_start(created)
@@ -547,7 +558,11 @@ class ArloFeed:
             cam = getattr(v, "camera", None)
             if not cam or not v.created_at:
                 continue
-            if not getattr(cam, "has_ai_captions", True):
+            has_feed_features = (
+                getattr(cam, "has_ai_captions", True)
+                or getattr(cam, "has_recognition", True)
+            )
+            if not has_feed_features:
                 continue
             dt = v.datetime or _recording_start(v.created_at)
             if not dt:
@@ -607,6 +622,8 @@ class ArloFeed:
                             v.recognized_people = feed_item.people
                             v.recognized_vehicles = feed_item.vehicles
                             v.feed_id = feed_item.feed_id
+                    else:
+                        v.caption = ""
                 if found_any:
                     self._camera_locations[device_id] = loc_id
                     break
@@ -635,7 +652,11 @@ class ArloFeed:
         if not self._enabled:
             return
 
-        if not getattr(camera, "has_ai_captions", True):
+        has_feed_features = (
+            getattr(camera, "has_ai_captions", True)
+            or getattr(camera, "has_recognition", True)
+        )
+        if not has_feed_features:
             return
 
         # New means recorded after pyaarlo started and strictly newer than previous
@@ -649,13 +670,16 @@ class ArloFeed:
         key = (camera.device_id, str(created))
         if key not in self._active_lookups:
             self._active_lookups.add(key)
-            self._core.tasks.run_now(
+            job_id = self._core.tasks.run_now(
                 self._run_lookup, camera=camera, created=created, start=start, new=new
             )
+            if job_id:
+                self._active_jobs[key] = job_id
 
     async def _run_lookup(
         self, camera: ArloCamera, created: Any, start: datetime, new: bool
     ) -> None:
+        key = (camera.device_id, str(created))
         try:
             await self._follow_recording(camera, created, start, new)
         except FeedMetadataError as err:
@@ -666,7 +690,8 @@ class ArloFeed:
         else:
             self._set_failing(False)
         finally:
-            self._active_lookups.discard((camera.device_id, str(created)))
+            self._active_jobs.pop(key, None)
+            self._active_lookups.discard(key)
 
     async def _follow_recording(
         self, camera: ArloCamera, created: Any, start: datetime, new: bool
@@ -706,11 +731,20 @@ class ArloFeed:
                 if changed:
                     last_published = feed_item
                     self._core.log.debug(
-                        f"feed: {camera.name} caption={feed_item.caption!r} "
-                        f"people={feed_item.people} vehicles={feed_item.vehicles} (look {look})"
+                        f"feed: {camera.name} caption_len={len(feed_item.caption or '')} "
+                        f"people_count={len(feed_item.people)} vehicles_count={len(feed_item.vehicles)} (look {look})"
                     )
 
-                if feed_item.is_complete:
+                wants_caption = getattr(camera, "has_ai_captions", True)
+                wants_names = getattr(camera, "has_recognition", True) and feed_item.can_be_named
+
+                complete = True
+                if wants_caption and not feed_item.caption:
+                    complete = False
+                if wants_names and not (feed_item.identifications or feed_item.people or feed_item.vehicles):
+                    complete = False
+
+                if complete and (feed_item.caption or feed_item.people or feed_item.vehicles or not feed_item.can_be_named):
                     return
 
         if item_dict is None:
