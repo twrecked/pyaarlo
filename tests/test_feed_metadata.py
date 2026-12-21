@@ -10,10 +10,15 @@ class FakeBackend(object):
         self.response = response
         self.http_status = http_status
         self.posts = []
+        self.gets = []
 
     async def post_with_status(self, path, params, raw=False):
         self.posts.append((path, params, raw))
         return self.http_status, self.response
+
+    async def get(self, path, params=None, raw=False):
+        self.gets.append((path, params, raw))
+        return self.response
 
 
 def _create_pyarlo(backend):
@@ -294,3 +299,104 @@ def test_feed_items_returns_empty_list_for_unexpected_metadata():
     assert arlo._feed_items_from_metadata(None) == []
     assert arlo._feed_items_from_metadata({}) == []
     assert arlo._feed_items_from_metadata({"groupByEvents": []}) == []
+
+
+@pytest.mark.asyncio
+async def test_feed_metadata_and_items_scope_to_a_device():
+    item = {"feedId": "feed-id", "name": "video-id"}
+    data = {"groupByEvents": {"event-key": [{"device-id": [item]}]}}
+    backend = FakeBackend({"success": True, "data": data})
+    arlo = _create_pyarlo(backend)
+
+    assert await arlo.feed_metadata("owner-id", "location-id", "20260524", device_id="device-id") is data
+    assert await arlo.feed_items("owner-id", "location-id", "20260524", device_id="device-id") == [item]
+
+    assert [post[0] for post in backend.posts] == [
+        "/hmsfeeds/users/owner-id/location-id/device-id/metadata"
+    ] * 2
+    assert "deviceId" not in backend.posts[0][1]
+
+
+@pytest.mark.asyncio
+async def test_feed_item_gets_one_item_by_feed_id():
+    item = {"feedId": "feed-id", "identifications": ["6"]}
+    backend = FakeBackend({"success": True, "data": {"deviceEvents": [item]}})
+    arlo = _create_pyarlo(backend)
+
+    assert await arlo.feed_item("owner-id", "location-id", "feed-id") is item
+    assert backend.gets == [
+        ("/hmsfeeds/users/owner-id/location-id/data", {"feedId": "feed-id"}, True)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", [{}, {"deviceEvents": []}, {"deviceEvents": ["not-an-item"]}])
+async def test_feed_item_returns_none_when_arlo_has_no_item(data):
+    arlo = _create_pyarlo(FakeBackend({"success": True, "data": data}))
+
+    assert await arlo.feed_item("owner-id", "location-id", "feed-id") is None
+
+
+@pytest.mark.asyncio
+async def test_feed_labels_gets_the_labels():
+    labels = {
+        "knownFaces": [{"labelId": "6", "labelName": "Resident"}],
+        "unknownFaces": [{"labelId": "22", "labelName": ""}],
+        "knownVehicles": [{"labelId": "131073", "labelName": "Car"}],
+        "unknownVehicles": [],
+    }
+    backend = FakeBackend({"success": True, "data": {"labels": labels}})
+    arlo = _create_pyarlo(backend)
+
+    assert await arlo.feed_labels("owner-id") is labels
+    assert backend.gets == [("/hmsfeeds/users/owner-id/labels", None, True)]
+
+
+@pytest.mark.asyncio
+async def test_feed_labels_returns_empty_dict_without_labels():
+    arlo = _create_pyarlo(FakeBackend({"success": True, "data": {}}))
+
+    assert await arlo.feed_labels("owner-id") == {}
+
+
+FEED_REFUSAL = {"success": False, "data": {"code": 500, "message": "feederror:refused"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response, reason",
+    [(FEED_REFUSAL, "feederror:refused"), ({"success": False}, "no reason given")],
+)
+async def test_feed_metadata_raises_when_arlo_refuses(response, reason):
+    arlo = _create_pyarlo(FakeBackend(response))
+
+    with pytest.raises(FeedMetadataError) as ctx:
+        await arlo.feed_metadata("owner-id", "location-id", "20260524")
+
+    assert ctx.value.http_status == 200
+    assert ctx.value.response_type == "dict"
+    assert "refused: {}".format(reason) in str(ctx.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response, response_type, reason",
+    [
+        (None, "NoneType", None),  # be.get() returns None for any HTTP failure
+        ("<html>", "str", None),
+        ({"success": True}, "dict", None),
+        ({"success": True, "data": []}, "dict", None),
+        (FEED_REFUSAL, "dict", "feederror:refused"),
+    ],
+)
+async def test_feed_gets_raise_when_arlo_gives_no_data(response, response_type, reason):
+    arlo = _create_pyarlo(FakeBackend(response))
+
+    for request in (arlo.feed_labels("owner-id"), arlo.feed_item("owner-id", "location-id", "feed-id")):
+        with pytest.raises(FeedMetadataError) as ctx:
+            await request
+
+        assert ctx.value.response_type == response_type
+        assert ctx.value.http_status is None
+        expected = "refused: {}".format(reason) if reason else "Arlo Feed request failed"
+        assert expected in str(ctx.value)
