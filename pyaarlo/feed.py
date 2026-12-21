@@ -17,6 +17,7 @@ from .constant import (
     LAST_VIDEO_CREATED_KEY,
     LAST_VIDEO_PEOPLE_KEY,
     LAST_VIDEO_VEHICLES_KEY,
+    SMART_FEATURES_KEY,
 )
 
 if TYPE_CHECKING:
@@ -238,12 +239,24 @@ class ArloFeed:
         self._enabled = enabled
         if turned_on:
             self.watch_cameras()
-            # Perform initial single lookup for current last recording of each camera
-            for camera in self._objs.cameras:
-                created = camera.attribute(LAST_VIDEO_CREATED_KEY)
-                start = _recording_start(created)
-                if start is not None:
-                    self._start_lookup(camera, created, start, new=False)
+            self._core.tasks.run_now(self._initial_captions_setup)
+
+    async def _initial_captions_setup(self) -> None:
+        try:
+            features = await self._core.be.smart_features()
+            if features:
+                self._core.st.set(["ARLO", SMART_FEATURES_KEY], features, prefix="aarlo")
+        except Exception as e:
+            self._core.log.debug(f"feed: initial smart features fetch failed: {e}")
+
+        # Perform initial single lookup for current last recording of each camera
+        for camera in self._objs.cameras:
+            if not getattr(camera, "has_ai_captions", True):
+                continue
+            created = camera.attribute(LAST_VIDEO_CREATED_KEY)
+            start = _recording_start(created)
+            if start is not None:
+                self._start_lookup(camera, created, start, new=False)
 
     def watch_cameras(self) -> None:
         """Register attribute callbacks on all cameras."""
@@ -534,6 +547,8 @@ class ArloFeed:
             cam = getattr(v, "camera", None)
             if not cam or not v.created_at:
                 continue
+            if not getattr(cam, "has_ai_captions", True):
+                continue
             dt = v.datetime or _recording_start(v.created_at)
             if not dt:
                 continue
@@ -618,6 +633,9 @@ class ArloFeed:
         previous = self._latest_recording.get(camera.device_id)
         self._latest_recording[camera.device_id] = max(start, previous or start)
         if not self._enabled:
+            return
+
+        if not getattr(camera, "has_ai_captions", True):
             return
 
         # New means recorded after pyaarlo started and strictly newer than previous

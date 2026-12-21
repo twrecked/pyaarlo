@@ -312,3 +312,18 @@ async def test_pyarlo_feed_property_and_delegation():
 
     assert isinstance(arlo.feed, ArloFeed)
     assert await arlo.feed_items("owner-1", "loc-1", "20260524") == []
+
+
+@pytest.mark.asyncio
+async def test_camera_smart_features_and_feed_skips_unsupported():
+    feed, core, objs = create_fake_feed()
+    camera = MagicMock()
+    camera.device_id = "cam-nocap-1"
+    camera.has_ai_captions = False
+    objs.cameras.append(camera)
+
+    feed.enable_captions(True)
+
+    with patch.object(feed, "_start_lookup") as mock_start:
+        feed._on_camera_new_recording(camera, LAST_VIDEO_CREATED_KEY, TIMESTAMP_MS)
+        mock_start.assert_not_called()

@@ -6,6 +6,9 @@ Unreleased
     matching with `lastCaptureVideoCaption`, `lastCaptureVideoPeople`, `lastCaptureVideoVehicles`,
     and `captionUpdate` callbacks. Gracefully handle accounts without label recognition
     permissions so captions continue to display (#256, twrecked/hass-aarlo#1215).
+  - Subscriptions: Fetch smart features and video features per device from Arlo Cloud,
+    exposing `has_ai_captions`, `has_vehicle_recognition`, and `has_face_recognition`
+    properties on `ArloCamera` to avoid querying Feed metadata for cameras without captioning.
   - CLI: Add `feed items`, `feed labels`, and `feed captions` (with `--follow` live streaming)
     commands to inspect Arlo Feed entries, recognition labels, and recording captions directly from
     the command line. Add `--captions` support to `pyaarlo media list` and `pyaarlo-monitor`.

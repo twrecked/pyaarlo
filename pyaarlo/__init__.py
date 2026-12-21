@@ -18,6 +18,7 @@ from .constant import (
     FEED_METADATA_PATH_FORMAT,
     PING_CAPABILITY,
     SLOW_REFRESH_INTERVAL,
+    SMART_FEATURES_KEY,
     TOTAL_BELLS_KEY,
     TOTAL_CAMERAS_KEY,
     TOTAL_LIGHTS_KEY,
@@ -229,6 +230,8 @@ class PyArlo:
         # Build Arlo objects.
         await self._refresh_devices()
         await self._refresh_capabilities()
+        if self._core.cfg.event_captions:
+            await self._refresh_smart_features()
         self._build_objects()
 
         if self._core.cfg.event_captions:
@@ -540,6 +543,14 @@ class PyArlo:
                     await get_capabilities(self._core, mid, iver)
                 except Exception as e:
                     self.vdebug(f"prefetch capabilities failed for {mid}/{iver}: {e}")
+
+    async def _refresh_smart_features(self) -> None:
+        try:
+            features = await self._core.be.smart_features()
+            if features:
+                self._core.st.set(["ARLO", SMART_FEATURES_KEY], features, prefix="aarlo")
+        except Exception as e:
+            self.vdebug(f"refresh smart features failed: {e}")
 
     async def _initial_refresh(self, wait: bool):
         self.debug(f"initial refresh, wait={wait}")

@@ -22,6 +22,7 @@ from ...constant import (
     MQTT_URL_KEY,
     NOTIFY_PATH,
     SESSION_PATH,
+    SMART_FEATURES_PATH,
     TFA_PUSH_DENIED_ERROR,
     TFA_PUSH_TYPE,
     TRANSID_PREFIX,
@@ -1563,6 +1564,17 @@ class ArloBackEnd:
     @property
     def multi_location(self):
         return self._multi_location
+
+    async def smart_features(self) -> dict[str, Any]:
+        """Fetch smart features and subscription capabilities."""
+        res = await self.get(SMART_FEATURES_PATH, raw=True)
+        if isinstance(res, dict) and res.get("success"):
+            data = res.get("data")
+            if isinstance(data, dict):
+                features = data.get("features")
+                if isinstance(features, dict):
+                    return features
+        return {}
 
     def add_listener(self, device_id, unique_id, callback):
         if device_id not in self._callbacks:
