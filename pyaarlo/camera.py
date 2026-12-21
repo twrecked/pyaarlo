@@ -33,6 +33,9 @@ from .constant import (
     LAST_VIDEO_THUMBNAIL_URL_KEY,
     LAST_VIDEO_OBJECT_TYPE,
     LAST_VIDEO_OBJECT_REGION,
+    LAST_VIDEO_CAPTION_KEY,
+    LAST_VIDEO_PEOPLE_KEY,
+    LAST_VIDEO_VEHICLES_KEY,
     LIGHT_BRIGHTNESS_KEY,
     LIGHT_MODE_KEY,
     MEDIA_COUNT_KEY,
@@ -703,6 +706,18 @@ class ArloCamera(ArloChildDevice):
     @property
     def last_video_object_region(self):
         return self._load(LAST_VIDEO_OBJECT_REGION, None)
+
+    @property
+    def last_video_caption(self) -> str | None:
+        return self._load(LAST_VIDEO_CAPTION_KEY, None)
+
+    @property
+    def last_video_people(self) -> list[str]:
+        return self._load(LAST_VIDEO_PEOPLE_KEY, [])
+
+    @property
+    def last_video_vehicles(self) -> list[str]:
+        return self._load(LAST_VIDEO_VEHICLES_KEY, [])
 
     def last_n_videos(self, count):
         """Returns the last count video objects describing the last captured videos.

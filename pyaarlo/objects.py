@@ -6,6 +6,7 @@ if TYPE_CHECKING:
     from .base_station import ArloBaseStation
     from .camera import ArloCamera
     from .doorbell import ArloDoorBell
+    from .feed import ArloFeed
     from .light import ArloLight
     from .location import ArloLocation
     from .media import ArloMediaLibrary
@@ -29,3 +30,4 @@ class ArloObjects:
         self.sirens: List[ArloSiren] = []
     
         self.ml: Union[ArloMediaLibrary, None] = None
+        self.feed: Union[ArloFeed, None] = None

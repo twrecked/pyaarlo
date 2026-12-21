@@ -1,4 +1,12 @@
 Unreleased
+  - Feed: Introduce `ArloFeed` subsystem managing Arlo Feed API operations, recognition
+    label caching and resolution, automatic caption lookup and retries, and recording
+    matching with `lastCaptureVideoCaption`, `lastCaptureVideoPeople`, `lastCaptureVideoVehicles`,
+    and `captionUpdate` callbacks. Gracefully handle accounts without label recognition
+    permissions so captions continue to display (#256, twrecked/hass-aarlo#1215).
+  - CLI: Add `feed items`, `feed labels`, and `feed captions` (with `--follow` live streaming)
+    commands to inspect Arlo Feed entries, recognition labels, and recording captions directly from
+    the command line. Add `--captions` support to `pyaarlo media list` and `pyaarlo-monitor`.
   - Authentication: Reduce default PUSH 2FA approval timeout from 300 to 120 seconds
     to align with Arlo Cloud's server-side challenge expiration window, and clarify
     server timeout errors when approval lapses (twrecked/hass-aarlo#1209).

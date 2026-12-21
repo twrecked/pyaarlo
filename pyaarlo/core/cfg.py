@@ -250,6 +250,10 @@ class ArloCfg:
         return self._get_bool("no_media_upload", False)
 
     @property
+    def event_captions(self) -> bool:
+        return self._get_bool("event_captions", False)
+
+    @property
     def media_retry(self) -> list[int]:
         retries = cast(list[int], self._kw.get("media_retry", []))
         if not retries and self.no_media_upload:

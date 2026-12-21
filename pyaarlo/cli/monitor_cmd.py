@@ -24,6 +24,7 @@ from .targets import parse_targets, match_device
 @click.option("--filter-event", default=None, help="Comma-separated event/attribute names to monitor")
 @click.option("--exclude-event", default=None, help="Comma-separated event/attribute names to ignore")
 @click.option("--compact", is_flag=True, default=False, help="Print events in single-line compact format")
+@click.option("--captions", is_flag=True, default=False, help="Enable automatic event captions")
 @click.option("-l", "--length", "--max-length", "max_length", type=int, default=None, help="Maximum value length (defaults to 80 in --compact mode, 0 for unlimited)")
 @click.option("--sse", is_flag=True, default=False, help="Shortcut for --backend sse")
 @click.option("--json", "json_output", is_flag=True, default=False, help="Print events as JSON lines")
@@ -34,6 +35,7 @@ def cli(
     filter_event: str | None,
     exclude_event: str | None,
     compact: bool,
+    captions: bool,
     max_length: int | None,
     sse: bool,
     json_output: bool,
@@ -73,6 +75,8 @@ def cli(
     async def _monitor() -> int:
         sys.stderr.write("Connecting to Arlo event stream...\n")
         arlo = await create_pyarlo(cli_ctx.config, wait_for_setup=True, start_background=True)
+        if captions:
+            arlo.feed.enable_captions(True)
 
         stop_event = asyncio.Event()
 

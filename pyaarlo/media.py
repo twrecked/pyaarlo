@@ -661,6 +661,42 @@ class ArloVideo(ArloMediaObject):
         return self._attrs.get("objRegion", None)
 
     @property
+    def caption(self) -> str | None:
+        """Returns the caption for the video, if available."""
+        return self._attrs.get("caption", None)
+
+    @caption.setter
+    def caption(self, value: str | None) -> None:
+        self._attrs["caption"] = value
+
+    @property
+    def recognized_people(self) -> list[str]:
+        """Returns list of recognized people names."""
+        return list(self._attrs.get("recognized_people", []))
+
+    @recognized_people.setter
+    def recognized_people(self, value: list[str]) -> None:
+        self._attrs["recognized_people"] = list(value)
+
+    @property
+    def recognized_vehicles(self) -> list[str]:
+        """Returns list of recognized vehicles names."""
+        return list(self._attrs.get("recognized_vehicles", []))
+
+    @recognized_vehicles.setter
+    def recognized_vehicles(self, value: list[str]) -> None:
+        self._attrs["recognized_vehicles"] = list(value)
+
+    @property
+    def feed_id(self) -> str | None:
+        """Returns Arlo Feed ID for this recording, if available."""
+        return self._attrs.get("feedId", None)
+
+    @feed_id.setter
+    def feed_id(self, value: str | None) -> None:
+        self._attrs["feedId"] = value
+
+    @property
     def video_url(self):
         """Returns the URL of the video."""
         return self._attrs.get("presignedContentUrl", None)

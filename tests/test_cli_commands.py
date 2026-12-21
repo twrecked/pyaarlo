@@ -27,7 +27,32 @@ def test_pyaarlo_help():
     assert "config" in result.output
     assert "media" in result.output
     assert "local-media" in result.output
+    assert "feed" in result.output
     assert "list" in result.output
+
+
+def test_pyaarlo_feed_help():
+    runner = CliRunner()
+    result = runner.invoke(pyaarlo_cli, ["feed", "--help"])
+    assert result.exit_code == 0
+    assert "items" in result.output
+    assert "labels" in result.output
+    assert "captions" in result.output
+
+    res_items = runner.invoke(pyaarlo_cli, ["feed", "items", "--help"])
+    assert res_items.exit_code == 0
+    assert "--camera" in res_items.output
+    assert "--date" in res_items.output
+
+    res_labels = runner.invoke(pyaarlo_cli, ["feed", "labels", "--help"])
+    assert res_labels.exit_code == 0
+    assert "--owner" in res_labels.output
+
+    res_captions = runner.invoke(pyaarlo_cli, ["feed", "captions", "--help"])
+    assert res_captions.exit_code == 0
+    assert "--camera" in res_captions.output
+    assert "--days" in res_captions.output
+    assert "--follow" in res_captions.output
 
 
 def test_pyaarlo_media_help():
@@ -42,6 +67,7 @@ def test_pyaarlo_media_help():
     assert "--camera" in res_list.output
     assert "--days" in res_list.output
     assert "--object" in res_list.output
+    assert "--captions" in res_list.output
 
     res_down = runner.invoke(pyaarlo_cli, ["media", "download", "--help"])
     assert res_down.exit_code == 0
@@ -166,6 +192,7 @@ def test_pyaarlo_monitor_help():
     assert "--filter-device" in result.output
     assert "--filter-event" in result.output
     assert "--compact" in result.output
+    assert "--captions" in result.output
     assert "--length" in result.output
     assert "--sse" in result.output
     assert "--backend" in result.output
