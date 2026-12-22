@@ -16,9 +16,9 @@ class FakeBackend(object):
         self.posts.append((path, params, raw))
         return self.http_status, self.response
 
-    async def get(self, path, params=None, raw=False):
+    async def get_with_status(self, path, params=None, raw=False):
         self.gets.append((path, params, raw))
-        return self.response
+        return self.http_status, self.response
 
 
 def _create_pyarlo(backend):
@@ -397,6 +397,6 @@ async def test_feed_gets_raise_when_arlo_gives_no_data(response, response_type, 
             await request
 
         assert ctx.value.response_type == response_type
-        assert ctx.value.http_status is None
+        assert ctx.value.http_status == 200
         expected = "refused: {}".format(reason) if reason else "Arlo Feed request failed"
         assert expected in str(ctx.value)

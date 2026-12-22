@@ -13,6 +13,7 @@ FEED_METADATA_PATH_FORMAT = "/hmsfeeds/users/{0}/{1}/metadata"  # {0} is owner_i
 FEED_DEVICE_METADATA_PATH_FORMAT = "/hmsfeeds/users/{0}/{1}/{2}/metadata"  # {2} is device_id
 FEED_ITEM_PATH_FORMAT = "/hmsfeeds/users/{0}/{1}/data"  # {0} is owner_id, {1} is location_id
 FEED_LABELS_PATH_FORMAT = "/hmsfeeds/users/{0}/labels"  # {0} is owner_id
+FEED_PREFERENCE_PATH_FORMAT = "/hmsfeeds/users/{0}/{1}/feed/preference"  # {0} is owner_id, {1} is location_id
 LOGIN_PATH = "/hmsweb/login/v2"
 SESSION_PATH = "/hmsweb/users/session/v3"
 LOGOUT_PATH = "/hmsweb/logout"
@@ -30,6 +31,8 @@ SIP_INFO_PATH = "/hmsweb/users/devices/sipInfo"
 SIP_INFO_V2_PATH = "/hmsweb/users/devices/sipInfo/v2"
 CAPABILITIES_PATH_FORMAT = "/resources/capabilities/{0}/{0}_{1}.json"
 CREATE_DEVICE_CERTS_PATH = "/hmsweb/users/devices/v2/security/cert/create"
+SMART_FEATURES_PATH = "/hmsweb/users/subscription/smart/features"
+SMART_FEATURES_KEY = "smartFeatures"
 RATLS_TOKEN_GENERATE_PATH = "/hmsweb/users/device/ratls/token"
 RATLS_CONNECTIVITY_PATH = '/hmsls/connectivity'
 RATLS_DOWNLOAD_PATH = "/hmsls/download"
@@ -251,6 +254,10 @@ LAST_VIDEO_URL_KEY = "lastCaptureVideoUrl"
 LAST_VIDEO_THUMBNAIL_URL_KEY = "lastCaptureThumbnailUrl"
 LAST_VIDEO_OBJECT_TYPE = "lastCaptureObjectType"
 LAST_VIDEO_OBJECT_REGION = "lastCaptureObjectRegion"
+LAST_VIDEO_CAPTION_KEY = "lastCaptureVideoCaption"
+LAST_VIDEO_PEOPLE_KEY = "lastCaptureVideoPeople"
+LAST_VIDEO_VEHICLES_KEY = "lastCaptureVideoVehicles"
+CAPTION_UPDATE_KEY = "captionUpdate"
 
 DEVICE_KEYS = [
     ACTIVITY_STATE_KEY,

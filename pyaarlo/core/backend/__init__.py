@@ -22,6 +22,7 @@ from ...constant import (
     MQTT_URL_KEY,
     NOTIFY_PATH,
     SESSION_PATH,
+    SMART_FEATURES_PATH,
     TFA_PUSH_DENIED_ERROR,
     TFA_PUSH_TYPE,
     TRANSID_PREFIX,
@@ -362,7 +363,8 @@ class ArloBackEnd:
         self._debug("event re-connected")
 
     async def _event_reconnect(self):
-        await self._event.stream.stop()
+        if self._event.stream is not None:
+            await self._event.stream.stop()
 
     async def _scheduled_token_renewal(self):
         self._debug("scheduled token renewal: starting graceful session rotation")
@@ -410,7 +412,7 @@ class ArloBackEnd:
 
                 if not self._logged_in and not self._event.loop_exiting:
                     # Sleep in small chunks to be interruptible
-                    for _ in range(wait_time):
+                    for _ in range(self.retry_after or wait_time):
                         if self._event.loop_exiting:
                             break
                         await asyncio.sleep(1)
@@ -964,6 +966,8 @@ class ArloBackEnd:
 
             # Attempt the auth.
             await self._auth_options(AUTH_PATH, self._auth.headers)
+            if self.retry_after:
+                return _AuthState.FAILED
             code, body = await self._auth_post(
                 AUTH_PATH, {
                     "email": self._cfg.username,
@@ -973,6 +977,12 @@ class ArloBackEnd:
                 },
                 self._auth.headers,
             )
+
+            if code == 429:
+                if not self.retry_after:
+                    self._req.auth_limit.defer(None)
+                self._log.error(f"login rate limited: retry in {self.retry_after}s")
+                return _AuthState.FAILED
 
             # Username/password mismatch.
             if code == 401:
@@ -1049,6 +1059,9 @@ class ArloBackEnd:
             _AuthState.TRUST_BROWSER: self._auth_trust_browser,
         }
         while self._auth.state not in (_AuthState.SUCCESS, _AuthState.FAILED) + stop_at:
+            if self.retry_after:
+                self._auth.state = _AuthState.FAILED
+                break
             step = steps.get(self._auth.state)
             if step is None:
                 self._log.error(f"login failed: unexpected auth state {self._auth.state}")
@@ -1082,6 +1095,8 @@ class ArloBackEnd:
 
         self._debug(f"auth: login exit state: {self._auth.state}")
         if self._auth.state != _AuthState.SUCCESS:
+            self._logged_in = False
+            await self.login_close()
             return False
 
         await self._auth_succeeded()
@@ -1197,7 +1212,8 @@ class ArloBackEnd:
             return LoginStep.AWAITING_CODE
 
     async def login_close(self) -> None:
-        """Drop the HTTP connections an interactive login opened."""
+        """Discard login connections and invalidate the recent-login shortcut."""
+        self._last_login_time = float("-inf")
         details = self._req.details
         for conn in (details.connection, details.async_connection):
             close = getattr(conn, "close", None)
@@ -1245,6 +1261,7 @@ class ArloBackEnd:
                 if await self._login_locked():
                     await self._event_reconnect()
                     return True
+                await self._event_reconnect()
                 return False
             finally:
                 self._req._is_logging_in = False
@@ -1292,7 +1309,11 @@ class ArloBackEnd:
         Update the connection headers to include the latest auth token and
         work out some important pieces of the user setup.
         """
-        return self._session_connection() and await self._session_v3_details()
+        if self._session_connection() and await self._session_v3_details():
+            self._req.auth_limit.backoff = 300
+            return True
+        await self.login_close()
+        return False
 
     async def _notify(
         self,
@@ -1384,6 +1405,14 @@ class ArloBackEnd:
         if reconnect_interval > 0:
             self._debug(f"automatically scheduling token renewal in {reconnect_interval}s")
             self._reconnect_job = self._tasks.run_in(self._scheduled_token_renewal, reconnect_interval)
+
+    @property
+    def retry_after(self) -> int:
+        return self._req.auth_limit.remaining
+
+    @property
+    def feed_available(self) -> bool:
+        return self.is_connected and not self.retry_after and not self._req.feed_limit.remaining
 
     @property
     def is_connected(self):
@@ -1563,6 +1592,17 @@ class ArloBackEnd:
     def multi_location(self):
         return self._multi_location
 
+    async def smart_features(self) -> dict[str, Any]:
+        """Fetch smart features and subscription capabilities."""
+        res = await self.get(SMART_FEATURES_PATH, raw=True)
+        if isinstance(res, dict) and res.get("success"):
+            data = res.get("data")
+            if isinstance(data, dict):
+                features = data.get("features")
+                if isinstance(features, dict):
+                    return features
+        return {}
+
     def add_listener(self, device_id, unique_id, callback):
         if device_id not in self._callbacks:
             self._callbacks[device_id] = []
@@ -1578,6 +1618,12 @@ class ArloBackEnd:
 
     def del_listener(self, device, callback):
         pass
+
+    async def get_with_status(
+        self, path: str, params: dict[str, Any] | None = None, *, raw: bool = False
+    ) -> tuple[int, Any]:
+        """Return the HTTP status and response body for a GET request."""
+        return await self._req.request_tuple(path=path, method="GET", params=params, raw=raw)
 
     async def post_with_status(
         self,
@@ -1706,8 +1752,4 @@ class ArloBackEnd:
 
     def ev_inject(self, response):
         self._event_run_callbacks(response)
-
-
-
-
 

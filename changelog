@@ -1,9 +1,28 @@
-Unreleased
+0.9.0-beta.11
+  - Feed: Introduce `ArloFeed` subsystem managing Arlo Feed API operations, recognition
+    label caching and resolution, push-driven caption updates, automatic fallback lookup
+    and retries, and recording matching with `lastCaptureVideoCaption`, `lastCaptureVideoPeople`,
+    `lastCaptureVideoVehicles`, and `captionUpdate` callbacks (#256, twrecked/hass-aarlo#1215).
+  - Push Delivery: Extract captions and recognized vehicle/person labels directly from live
+    `feedNotification` event stream packets to provide real-time updates and eliminate redundant
+    cloud lookups.
+  - Subscriptions: Fetch smart features and video features per device from Arlo Cloud,
+    exposing `has_ai_captions`, `has_vehicle_recognition`, and `has_face_recognition`
+    properties on `ArloCamera` to avoid querying Feed metadata for cameras without captioning.
+  - Backend: Handle HTTP 429 rate limiting with automatic exponential backoff and `Retry-After`
+    support. Guard disconnected HTTP sessions from generating exceptions while waiting for
+    reconnection, and pause periodic device/mode refreshes while offline.
+  - CLI: Add `feed items`, `feed labels`, and `feed captions` (with `--follow` live streaming)
+    commands to inspect Arlo Feed entries, recognition labels, and recording captions directly from
+    the command line. Add `--captions` support to `pyaarlo media list` and `pyaarlo-monitor`.
+  - CLI: Fix JSON output in `pyaarlo-monitor` when handling binary image thumbnails.
   - Authentication: Reduce default PUSH 2FA approval timeout from 300 to 120 seconds
     to align with Arlo Cloud's server-side challenge expiration window, and clarify
     server timeout errors when approval lapses (twrecked/hass-aarlo#1209).
   - Devices: Preserve reported interface IDs, return None for missing IDs, and
     show the interface alongside the model in detailed CLI device listings.
+  - Backend: Guard stream stop in `_event_reconnect()` to prevent `NoneType` errors
+    when session reauthentication occurs before the event stream is established.
 
 0.9.0-beta.10
   - Cameras: Add single-step pan and tilt controls and return to home through the

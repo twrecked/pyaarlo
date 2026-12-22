@@ -27,7 +27,32 @@ def test_pyaarlo_help():
     assert "config" in result.output
     assert "media" in result.output
     assert "local-media" in result.output
+    assert "feed" in result.output
     assert "list" in result.output
+
+
+def test_pyaarlo_feed_help():
+    runner = CliRunner()
+    result = runner.invoke(pyaarlo_cli, ["feed", "--help"])
+    assert result.exit_code == 0
+    assert "items" in result.output
+    assert "labels" in result.output
+    assert "captions" in result.output
+
+    res_items = runner.invoke(pyaarlo_cli, ["feed", "items", "--help"])
+    assert res_items.exit_code == 0
+    assert "--camera" in res_items.output
+    assert "--date" in res_items.output
+
+    res_labels = runner.invoke(pyaarlo_cli, ["feed", "labels", "--help"])
+    assert res_labels.exit_code == 0
+    assert "--owner" in res_labels.output
+
+    res_captions = runner.invoke(pyaarlo_cli, ["feed", "captions", "--help"])
+    assert res_captions.exit_code == 0
+    assert "--camera" in res_captions.output
+    assert "--days" in res_captions.output
+    assert "--follow" in res_captions.output
 
 
 def test_pyaarlo_media_help():
@@ -42,6 +67,7 @@ def test_pyaarlo_media_help():
     assert "--camera" in res_list.output
     assert "--days" in res_list.output
     assert "--object" in res_list.output
+    assert "--captions" in res_list.output
 
     res_down = runner.invoke(pyaarlo_cli, ["media", "download", "--help"])
     assert res_down.exit_code == 0
@@ -166,6 +192,7 @@ def test_pyaarlo_monitor_help():
     assert "--filter-device" in result.output
     assert "--filter-event" in result.output
     assert "--compact" in result.output
+    assert "--captions" in result.output
     assert "--length" in result.output
     assert "--sse" in result.output
     assert "--backend" in result.output
@@ -524,6 +551,34 @@ def test_pyaarlo_light_cli():
         res_all = runner.invoke(pyaarlo_cli, ["light", "on", "all"])
         assert res_all.exit_code == 0
         mock_light.turn_on.assert_called_once()
+
+
+def test_monitor_json_binary_attributes_and_raw_packets():
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    camera = MagicMock(device_id="camera1")
+    camera.name = "Door"
+    arlo = MagicMock(cameras=[camera], stop=AsyncMock())
+
+    async def send_events():
+        callback = camera.add_attr_callback.call_args.args[1]
+        callback(camera, "presignedLastImageData", b"jpeg")
+        callback(camera, "motionDetected", True)
+        raw = arlo._core.be.add_any_listener.call_args.args[0]
+        raw("test", {"data": [bytearray(b"image"), 42]})
+
+    with (
+        patch("pyaarlo.cli.monitor_cmd.create_pyarlo", return_value=arlo),
+        patch("asyncio.Event.wait", side_effect=send_events),
+        patch("pyaarlo.cli.common.load_config", return_value={}),
+    ):
+        result = CliRunner().invoke(monitor_cli, ["--raw", "--json"])
+    assert result.exit_code == 0, result.exception
+    image, motion, packet = map(json.loads, result.stdout.splitlines())
+    assert image["value"] == "<bytes len=4>"
+    assert motion["value"] is True
+    assert packet["event"]["data"] == ["<bytes len=5>", 42]
 
 
 def test_monitor_and_utils_hass_option(tmp_path):

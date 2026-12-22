@@ -18,6 +18,7 @@ from .constant import (
     FEED_METADATA_PATH_FORMAT,
     PING_CAPABILITY,
     SLOW_REFRESH_INTERVAL,
+    SMART_FEATURES_KEY,
     TOTAL_BELLS_KEY,
     TOTAL_CAMERAS_KEY,
     TOTAL_LIGHTS_KEY,
@@ -47,50 +48,9 @@ from .capabilities import ArloTypes, is_resource, supports_spotlight, supports_f
 from .utils import time_to_arlotime
 
 
-__version__ = "0.9.0-beta.10"
+__version__ = "0.9.0-beta.11"
 
-
-class FeedMetadataError(Exception):
-    """Raised when an Arlo Feed metadata response cannot be used."""
-
-    def __init__(
-        self,
-        message: str,
-        http_status: int | None = None,
-        response_type: str | None = None,
-        response_keys: tuple[str, ...] | None = None,
-        meta_code: int | None = None,
-        meta_error: int | None = None,
-    ) -> None:
-        self.http_status = http_status
-        self.response_type = response_type
-        self.response_keys = response_keys
-        self.meta_code = meta_code
-        self.meta_error = meta_error
-
-        details = []
-        if http_status is not None:
-            details.append("http_status={}".format(http_status))
-        if response_type is not None:
-            details.append("response_type={}".format(response_type))
-        if response_keys is not None:
-            details.append("response_keys={}".format(",".join(response_keys)))
-        if meta_code is not None:
-            details.append("meta_code={}".format(meta_code))
-        if meta_error is not None:
-            details.append("meta_error={}".format(meta_error))
-
-        if details:
-            message = "{} ({})".format(message, ", ".join(details))
-        Exception.__init__(self, message)
-
-
-def _feed_refusal(response: dict[str, Any]) -> str | None:
-    """Return Arlo's reason if a Feed response says `success: false`, else `None`."""
-    if response.get("success") is not False:
-        return None
-    data = response.get("data")
-    return str(data.get("message")) if isinstance(data, dict) else "no reason given"
+from .feed import ArloFeed, ArloFeedItem, ArloFeedLabel, FeedMetadataError
 
 
 class PyArlo:
@@ -256,6 +216,7 @@ class PyArlo:
         ## Fill out the object store.
         # The lists are created empty but we need to add in the media library.
         self._objs.ml = ArloMediaLibrary(self._core, self._objs)
+        self._objs.feed = ArloFeed(self._core, self._objs, self._refresh_smart_features)
 
         # Slow piece.
         # Get locations for multi location sites.
@@ -270,6 +231,9 @@ class PyArlo:
         await self._refresh_devices()
         await self._refresh_capabilities()
         self._build_objects()
+
+        if self._core.cfg.event_captions:
+            self._objs.feed.enable_captions(True)
 
         # Save out unchanging stats!
         self._core.st.set(["ARLO", TOTAL_CAMERAS_KEY], len(self._objs.cameras), prefix="aarlo")
@@ -519,6 +483,8 @@ class PyArlo:
     async def _fast_refresh(self):
         self.vdebug("fast refresh")
         self._core.tasks.run_now(self._core.st.save)
+        if not self.is_connected:
+            return
         await self._ping_bases()
 
         # do we need to reload the modes?
@@ -559,6 +525,8 @@ class PyArlo:
             self._core.tasks.run_now(self._refresh_camera_media, wait=False)
 
     async def _slow_refresh(self):
+        if not self.is_connected:
+            return
         self.vdebug("slow refresh")
         self._core.tasks.run_now(self._refresh_capabilities)
         self._core.tasks.run_now(self._refresh_bases, initial=False)
@@ -577,6 +545,14 @@ class PyArlo:
                     await get_capabilities(self._core, mid, iver)
                 except Exception as e:
                     self.vdebug(f"prefetch capabilities failed for {mid}/{iver}: {e}")
+
+    async def _refresh_smart_features(self) -> None:
+        try:
+            features = await self._core.be.smart_features()
+            if features:
+                self._core.st.set(["ARLO", SMART_FEATURES_KEY], features, prefix="aarlo")
+        except Exception as e:
+            self.vdebug(f"refresh smart features failed: {e}")
 
     async def _initial_refresh(self, wait: bool):
         self.debug(f"initial refresh, wait={wait}")
@@ -639,6 +615,11 @@ class PyArlo:
     @property
     def ml(self):
         return self._objs.ml
+
+    @property
+    def retry_after(self) -> int:
+        """Seconds remaining before another authentication attempt is allowed."""
+        return self._core.be.retry_after
 
     @property
     def is_connected(self) -> bool:
@@ -959,6 +940,20 @@ class PyArlo:
             max_pages=max_pages,
         )
 
+    @property
+    def feed(self) -> ArloFeed:
+        feed = getattr(self, "_feed", None)
+        if feed is None:
+            objs = getattr(self, "_objs", None)
+            feed = getattr(objs, "feed", None) if objs is not None else None
+            if feed is None:
+                core = getattr(self, "_core", None) or ArloCore()
+                objs = objs if objs is not None else ArloObjects()
+                feed = ArloFeed(core, objs)
+                objs.feed = feed
+            self._feed = feed
+        return feed
+
     async def feed_metadata(
         self,
         owner_id: str,
@@ -970,123 +965,21 @@ class PyArlo:
         asc: bool = False,
         device_id: str | None = None,
     ) -> dict[str, Any]:
-        """Return one Arlo Feed metadata page for a location.
-
-        :param owner_id: Owner/user id for the Arlo location.
-        :type owner_id: str
-        :param location_id: Arlo location id.
-        :type location_id: str
-        :param from_date: Starting date in YYYYMMDD format.
-        :type from_date: str
-        :param limit: Maximum number of Feed metadata groups to request.
-        :type limit: int
-        :param group_by: Feed grouping requested from Arlo.
-        :type group_by: str
-        :param next_page: Cursor from a previous response's `nextPage`.
-        :type next_page: str
-        :param asc: If `True`, request oldest-first ordering.
-        :type asc: bool
-        :param device_id: If given, only this device's Feed is requested.
-        :type device_id: str
-        :return: Unwrapped Feed metadata response for one page.
-        :rtype: dict
-        :raises FeedMetadataError: if Arlo returns a failed or unrecognized
-          Feed metadata response.
-
-        Event Caption data, when present, is preserved in the raw response under
-        the Feed item's `harlem` field.
-        """
-        params: dict[str, Any] = {
-            "asc": asc,
-            "fromDate": from_date,
-            "limit": limit,
-            "groupBy": group_by,
-        }
-        if next_page is not None:
-            params["nextPage"] = next_page
-
-        if device_id is None:
-            path = FEED_METADATA_PATH_FORMAT.format(owner_id, location_id)
-        else:
-            path = FEED_DEVICE_METADATA_PATH_FORMAT.format(owner_id, location_id, device_id)
-        res = self.be.post_with_status(path, params, raw=True)
-        http_status, response = await res if inspect.isawaitable(res) else res
-
-        if http_status != 200:
-            raise FeedMetadataError(
-                "Arlo Feed metadata request failed",
-                http_status=http_status,
-            )
-
-        if not isinstance(response, dict):
-            raise FeedMetadataError(
-                "Arlo Feed metadata request returned no usable response",
-                http_status=http_status,
-                response_type=type(response).__name__,
-            )
-
-        response_keys = tuple(sorted(str(key) for key in response.keys()))
-        meta = response.get("meta")
-        meta_error = meta.get("error") if isinstance(meta, dict) else None
-        if not isinstance(meta_error, int):
-            meta_error = None
-        if isinstance(meta, dict) and "code" in meta and meta.get("code") != 200:
-            raise FeedMetadataError(
-                "Arlo Feed metadata request failed",
-                http_status=http_status,
-                response_type="dict",
-                response_keys=response_keys,
-                meta_code=meta.get("code"),
-                meta_error=meta_error,
-            )
-
-        refusal = _feed_refusal(response)
-        if refusal is not None:
-            raise FeedMetadataError(
-                "Arlo Feed metadata request refused: {}".format(refusal),
-                http_status=http_status,
-                response_type="dict",
-                response_keys=response_keys,
-            )
-
-        data = response.get("data")
-        if not isinstance(data, dict):
-            meta_code = meta.get("code") if isinstance(meta, dict) else None
-            raise FeedMetadataError(
-                "Arlo Feed metadata response missing metadata data",
-                http_status=http_status,
-                response_type="dict",
-                response_keys=response_keys,
-                meta_code=meta_code,
-                meta_error=meta_error,
-            )
-
-        return data
+        """Return one Arlo Feed metadata page for a location."""
+        return await self.feed.metadata(
+            owner_id,
+            location_id,
+            from_date,
+            limit=limit,
+            group_by=group_by,
+            next_page=next_page,
+            asc=asc,
+            device_id=device_id,
+        )
 
     def _feed_items_from_metadata(self, metadata: Any) -> list[dict[str, Any]]:
         """Return Feed item dictionaries from a Feed metadata response."""
-        if not isinstance(metadata, dict):
-            return []
-
-        items: list[dict[str, Any]] = []
-        group_by_events = metadata.get("groupByEvents", {})
-        if not isinstance(group_by_events, dict):
-            return items
-
-        for event_groups in group_by_events.values():
-            if not isinstance(event_groups, list):
-                continue
-            for event_group in event_groups:
-                if not isinstance(event_group, dict):
-                    continue
-                for device_events in event_group.values():
-                    if not isinstance(device_events, list):
-                        continue
-                    for item in device_events:
-                        if isinstance(item, dict):
-                            items.append(item)
-
-        return items
+        return self.feed._feed_items_from_metadata(metadata)
 
     async def feed_items(
         self,
@@ -1098,62 +991,28 @@ class PyArlo:
         asc: bool = False,
         device_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Return Feed item dictionaries for one Feed metadata page.
-
-        This requests Feed metadata grouped by events, then flattens the
-        `groupByEvents` response into the raw Feed item dictionaries.
-        """
-        metadata = await self.feed_metadata(
+        """Return Feed item dictionaries for one Feed metadata page."""
+        return await self.feed.items(
             owner_id,
             location_id,
             from_date,
             limit=limit,
-            group_by="events",
             next_page=next_page,
             asc=asc,
             device_id=device_id,
         )
-        return self._feed_items_from_metadata(metadata)
 
     async def _feed_get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return the `data` of a Feed GET, or raise `FeedMetadataError`."""
-        res = self.be.get(path, params, raw=True)
-        response = await res if inspect.isawaitable(res) else res
-        if isinstance(response, dict):
-            refusal = _feed_refusal(response)
-            if refusal is not None:
-                raise FeedMetadataError(
-                    "Arlo Feed request refused: {}".format(refusal), response_type="dict"
-                )
-            if isinstance(response.get("data"), dict):
-                return response["data"]
-        raise FeedMetadataError("Arlo Feed request failed", response_type=type(response).__name__)
+        return await self.feed._feed_get(path, params)
 
     async def feed_item(self, owner_id: str, location_id: str, feed_id: str) -> dict[str, Any] | None:
-        """Return one Feed item by the `feedId` of a `feed_items()` entry.
-
-        :return: The raw Feed item, or `None` if Arlo has no such item.
-        :raises FeedMetadataError: if Arlo does not answer with Feed data.
-        """
-        data = await self._feed_get(
-            FEED_ITEM_PATH_FORMAT.format(owner_id, location_id), {"feedId": feed_id}
-        )
-        events = data.get("deviceEvents")
-        if isinstance(events, list) and events and isinstance(events[0], dict):
-            return events[0]
-        return None
+        """Return one Feed item by the `feedId` of a `feed_items()` entry."""
+        return await self.feed.item(owner_id, location_id, feed_id)
 
     async def feed_labels(self, owner_id: str) -> dict[str, Any]:
-        """Return the people and vehicles the account has named for recognition.
-
-        A Feed item's `identifications` are `labelId` values of these labels.
-
-        :return: Arlo's `labels` dictionary: `knownFaces`, `knownVehicles`,
-          `unknownFaces` and `unknownVehicles`, each a list of label dictionaries.
-        :raises FeedMetadataError: if Arlo does not answer with Feed data.
-        """
-        labels = (await self._feed_get(FEED_LABELS_PATH_FORMAT.format(owner_id))).get("labels")
-        return labels if isinstance(labels, dict) else {}
+        """Return the people and vehicles the account has named for recognition."""
+        return await self.feed.labels(owner_id)
 
     def inject_response(self, response):
         """Inject a raw JSON response (simulating a network packet) directly into the event stream.
@@ -1214,7 +1073,6 @@ class PyArlo:
     def vdebug(self, msg: str) -> None:
         if self._core.log is not None:
             self._core.log.vdebug(msg)
-
 
 
 

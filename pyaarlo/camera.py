@@ -33,6 +33,9 @@ from .constant import (
     LAST_VIDEO_THUMBNAIL_URL_KEY,
     LAST_VIDEO_OBJECT_TYPE,
     LAST_VIDEO_OBJECT_REGION,
+    LAST_VIDEO_CAPTION_KEY,
+    LAST_VIDEO_PEOPLE_KEY,
+    LAST_VIDEO_VEHICLES_KEY,
     LIGHT_BRIGHTNESS_KEY,
     LIGHT_MODE_KEY,
     MEDIA_COUNT_KEY,
@@ -53,6 +56,7 @@ from .constant import (
     SIP_PUSH_TO_TALK_KEY,
     SIP_STREAMING_KEY,
     SIREN_STATE_KEY,
+    SMART_FEATURES_KEY,
     SNAPSHOT_KEY,
     SPOTLIGHT_BRIGHTNESS_KEY,
     SPOTLIGHT_KEY,
@@ -173,6 +177,9 @@ class ArloCamera(ArloChildDevice):
                 self._save_and_do_callbacks(LAST_VIDEO_THUMBNAIL_URL_KEY, videos[0].thumbnail_url)
                 self._save_and_do_callbacks(LAST_VIDEO_OBJECT_TYPE, videos[0].object_type)
                 self._save_and_do_callbacks(LAST_VIDEO_OBJECT_REGION, videos[0].object_region)
+                self._save_and_do_callbacks(LAST_VIDEO_CAPTION_KEY, None)
+                self._save_and_do_callbacks(LAST_VIDEO_PEOPLE_KEY, [])
+                self._save_and_do_callbacks(LAST_VIDEO_VEHICLES_KEY, [])
 
         # Tell anyone listening about the new capture and how it affects things.
         self._save_and_do_callbacks(CAPTURED_TODAY_KEY, captured_today)
@@ -703,6 +710,63 @@ class ArloCamera(ArloChildDevice):
     @property
     def last_video_object_region(self):
         return self._load(LAST_VIDEO_OBJECT_REGION, None)
+
+    @property
+    def last_video_caption(self) -> str | None:
+        return self._load(LAST_VIDEO_CAPTION_KEY, None)
+
+    @property
+    def last_video_people(self) -> list[str]:
+        return self._load(LAST_VIDEO_PEOPLE_KEY, [])
+
+    @property
+    def last_video_vehicles(self) -> list[str]:
+        return self._load(LAST_VIDEO_VEHICLES_KEY, [])
+
+    @property
+    def smart_features(self) -> dict[str, Any] | None:
+        """Return videoFeatures dictionary for this camera from subscription features, or None if not loaded."""
+        all_features = self._core.st.get(["ARLO", SMART_FEATURES_KEY], default=None)
+        if all_features is None:
+            return None
+        if isinstance(all_features, dict):
+            for key, val in all_features.items():
+                if (key == self.device_id or key.endswith(f"_{self.device_id}")) and isinstance(val, dict):
+                    smart = val.get("smartFeatures", {})
+                    if isinstance(smart, dict):
+                        vf = smart.get("videoFeatures", {})
+                        if isinstance(vf, dict):
+                            return vf
+        return {}
+
+    @property
+    def has_ai_captions(self) -> bool:
+        """Returns True if camera supports and has AI event captions enabled."""
+        vf = self.smart_features
+        if vf is None:
+            return True
+        return bool(vf.get("aiCaptions", False))
+
+    @property
+    def has_vehicle_recognition(self) -> bool:
+        """Returns True if camera supports and has vehicle recognition enabled."""
+        vf = self.smart_features
+        if vf is None:
+            return True
+        return bool(vf.get("vehicleRecognition", False))
+
+    @property
+    def has_face_recognition(self) -> bool:
+        """Returns True if camera supports and has face recognition enabled."""
+        vf = self.smart_features
+        if vf is None:
+            return True
+        return bool(vf.get("faceRecognition", False))
+
+    @property
+    def has_recognition(self) -> bool:
+        """Returns True if camera supports vehicle or face recognition."""
+        return self.has_vehicle_recognition or self.has_face_recognition
 
     def last_n_videos(self, count):
         """Returns the last count video objects describing the last captured videos.

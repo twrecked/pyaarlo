@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import os
 import shutil
+import signal
 import sys
 import time
 from pathlib import Path
@@ -34,6 +35,8 @@ from .recording import record_camera, recording_timezone
 from .targets import parse_targets, resolve_devices, resolve_location
 from .. import PyArlo
 from ..base_station import ArloBaseStation
+from ..constant import CAPTION_UPDATE_KEY, LAST_VIDEO_CREATED_KEY
+from ..feed import FeedMetadataError
 from ..media import (
     extract_base_dir_from_format,
     format_bytes,
@@ -1500,6 +1503,7 @@ def _filter_videos(
 @click.option("--from", "date_from", default=None, help="Start date (YYYY-MM-DD)")
 @click.option("--to", "date_to", default=None, help="End date (YYYY-MM-DD)")
 @click.option("--object", "object_type", default=None, help="Filter by detected object (person, vehicle, animal, package, motion)")
+@click.option("--captions", is_flag=True, default=False, help="Include Arlo event captions")
 @click.option("--compact", is_flag=True, default=False, help="Display one line per recording")
 @click.option("--json", "json_output", is_flag=True, default=False, help="Display as JSON lines")
 @click.pass_obj
@@ -1511,6 +1515,7 @@ def media_list(
     date_from: str | None,
     date_to: str | None,
     object_type: str | None,
+    captions: bool,
     compact: bool,
     json_output: bool,
 ) -> None:
@@ -1539,6 +1544,9 @@ def media_list(
                 click.echo(f"No recordings matching filters found between {d_from} and {d_to}.")
                 return 0
 
+            if captions:
+                await arlo.feed.enrich_videos(filtered)
+
             for vid in filtered:
                 cam = getattr(vid, "camera", None)
                 cam_name = getattr(cam, "name", "unknown")
@@ -1549,6 +1557,9 @@ def media_list(
                 dt_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else "unknown"
                 vid_id = getattr(vid, "id", "")
                 url = getattr(vid, "video_url", "")
+                cap_text = getattr(vid, "caption", None)
+                people = getattr(vid, "recognized_people", [])
+                vehicles = getattr(vid, "recognized_vehicles", [])
 
                 if json_output:
                     payload = {
@@ -1560,11 +1571,28 @@ def media_list(
                         "duration": duration,
                         "url": url,
                     }
+                    if captions:
+                        payload["caption"] = cap_text
+                        payload["recognized_people"] = people
+                        payload["recognized_vehicles"] = vehicles
                     click.echo(json.dumps(payload))
                 elif compact:
-                    click.echo(f"{dt_str} [{cam_name}] {obj_label} ({duration}s) - id={vid_id}")
+                    caption_part = f' - "{cap_text}"' if (captions and cap_text) else ""
+                    labels_parts = []
+                    if captions and people:
+                        labels_parts.append(f"people={', '.join(people)}")
+                    if captions and vehicles:
+                        labels_parts.append(f"vehicles={', '.join(vehicles)}")
+                    labels_str = f" - {' '.join(labels_parts)}" if labels_parts else ""
+                    click.echo(f"{dt_str} [{cam_name}] {obj_label} ({duration}s){caption_part}{labels_str} - id={vid_id}")
                 else:
                     click.echo(f"[{dt_str}] {cam_name}: {obj_label} ({duration}s)")
+                    if captions and cap_text:
+                        click.echo(f"  Caption:  {cap_text}")
+                    if captions and people:
+                        click.echo(f"  People:   {', '.join(people)}")
+                    if captions and vehicles:
+                        click.echo(f"  Vehicles: {', '.join(vehicles)}")
                     click.echo(f"  ID:  {vid_id}")
                     click.echo(f"  URL: {url}")
             return 0
@@ -1748,6 +1776,382 @@ def media_prune(
     click.echo(f"Deleted {deleted:,} file(s) (freed {format_bytes(freed)}).")
     if not keep_empty_dirs:
         click.echo(f"Removed {dirs:,} empty directory(ies).")
+
+
+# -------------------------------------------------------------------------
+# Feed & Captions
+# -------------------------------------------------------------------------
+@cli.group()
+def feed() -> None:
+    """Access Arlo Feed items, recognition labels, and event captions."""
+    pass
+
+
+@feed.command("labels")
+@click.option("--owner", default=None, help="Owner ID (defaults to primary account owner)")
+@click.option("--json", "json_output", is_flag=True, default=False, help="Display as JSON")
+@click.pass_obj
+def feed_labels_cmd(cli_ctx: CLIContext, owner: str | None, json_output: bool) -> None:
+    """List recognized people and vehicles from Arlo Feed."""
+    import json
+
+    async def _run() -> int:
+        use_cache = not cli_ctx.ignore_cache
+        arlo = await create_pyarlo(
+            cli_ctx.config,
+            wait_for_setup=False,
+            start_background=False,
+            refresh_devices=not use_cache,
+        )
+        try:
+            if not owner:
+                if arlo.cameras and getattr(arlo.cameras[0], "owner_id", None):
+                    owner_id = arlo.cameras[0].owner_id
+                else:
+                    owner_id = getattr(arlo.be, "user_id", None)
+            else:
+                owner_id = owner
+            if not owner_id:
+                click.echo("Error: unable to determine account owner ID.", err=True)
+                return 1
+
+            known_faces: list[dict[str, Any]] = []
+            known_vehicles: list[dict[str, Any]] = []
+            unknown_faces: list[dict[str, Any]] = []
+            unknown_vehicles: list[dict[str, Any]] = []
+
+            # 1. Query location feed preferences (accessible to both primary and shared accounts)
+            for loc in arlo.locations:
+                try:
+                    pref = await arlo.feed.feed_preference(owner_id, loc.device_id)
+                    for f in pref.get("knownFaces", []):
+                        if f not in known_faces:
+                            known_faces.append(f)
+                    for v in pref.get("knownVehicles", []):
+                        if v not in known_vehicles:
+                            known_vehicles.append(v)
+                except Exception:
+                    pass
+
+            # 2. Query account labels if permitted
+            try:
+                raw_labels = await arlo.feed.labels(owner_id)
+                for f in raw_labels.get("knownFaces", []):
+                    if f not in known_faces:
+                        known_faces.append(f)
+                for v in raw_labels.get("knownVehicles", []):
+                    if v not in known_vehicles:
+                        known_vehicles.append(v)
+                unknown_faces.extend(raw_labels.get("unknownFaces", []))
+                unknown_vehicles.extend(raw_labels.get("unknownVehicles", []))
+            except FeedMetadataError as err:
+                if not known_faces and not known_vehicles:
+                    if "not authorized" in str(err).lower() or err.http_status in (401, 403):
+                        click.echo(
+                            f"Account is not authorized to read recognition labels for owner {owner_id} "
+                            "(shared/guest accounts typically do not have label permissions in Arlo).",
+                            err=True,
+                        )
+                        return 1
+
+            if json_output:
+                combined = {
+                    "knownFaces": known_faces,
+                    "knownVehicles": known_vehicles,
+                    "unknownFaces": unknown_faces,
+                    "unknownVehicles": unknown_vehicles,
+                }
+                click.echo(json.dumps(combined, indent=2))
+                return 0
+
+            click.echo(f"Account Labels ({owner_id}):")
+            click.echo(f"  Known People ({len(known_faces)}):")
+            for f in known_faces:
+                l_id = f.get("labelIds") or f.get("labelId")
+                click.echo(f"    - {f.get('labelName', 'unnamed')} (ID: {l_id})")
+            click.echo(f"  Known Vehicles ({len(known_vehicles)}):")
+            for v in known_vehicles:
+                l_id = v.get("labelIds") or v.get("labelId")
+                click.echo(f"    - {v.get('labelName', 'unnamed')} (ID: {l_id})")
+            if unknown_faces:
+                click.echo(f"  Unknown Faces ({len(unknown_faces)}):")
+                for u in unknown_faces:
+                    click.echo(f"    - ID: {u.get('labelId')}")
+            if unknown_vehicles:
+                click.echo(f"  Unknown Vehicles ({len(unknown_vehicles)}):")
+                for uv in unknown_vehicles:
+                    click.echo(f"    - ID: {uv.get('labelId')}")
+            return 0
+        finally:
+            await arlo.stop(logout=False)
+
+    run_async_cli(cli_ctx, _run())
+
+
+@feed.command("items")
+@click.option("-c", "--camera", "camera_target", default=None, help="Filter by camera name or device ID")
+@click.option("--date", default=None, help="Date in YYYYMMDD or YYYY-MM-DD (defaults to today)")
+@click.option("--limit", type=int, default=50, help="Maximum items to return")
+@click.option("--json", "json_output", is_flag=True, default=False, help="Display as JSON lines")
+@click.pass_obj
+def feed_items_cmd(
+    cli_ctx: CLIContext,
+    camera_target: str | None,
+    date: str | None,
+    limit: int,
+    json_output: bool,
+) -> None:
+    """List raw Arlo Feed items for a specific date."""
+    import json
+
+    feed_date = date.replace("-", "").strip() if date else datetime.datetime.now().strftime("%Y%m%d")
+
+    async def _run() -> int:
+        use_cache = not cli_ctx.ignore_cache
+        arlo = await create_pyarlo(
+            cli_ctx.config,
+            wait_for_setup=False,
+            start_background=False,
+            refresh_devices=not use_cache,
+        )
+        try:
+            device_id = None
+            owner_id = getattr(arlo.be, "user_id", None)
+            if camera_target:
+                cam = next(
+                    (c for c in arlo.cameras if camera_target.lower() in (c.name.lower(), c.device_id.lower())),
+                    None,
+                )
+                if not cam:
+                    click.echo(f"Camera '{camera_target}' not found.", err=True)
+                    return 1
+                device_id = cam.device_id
+                owner_id = cam.owner_id or cam.user_id or owner_id
+
+            if not owner_id and arlo.cameras:
+                owner_id = arlo.cameras[0].owner_id or arlo.cameras[0].user_id
+            if not owner_id:
+                click.echo("Error: unable to determine account owner ID.", err=True)
+                return 1
+
+            location_id = arlo.locations[0].device_id if arlo.locations else "default"
+            items = await arlo.feed.items(
+                owner_id=owner_id,
+                location_id=location_id,
+                from_date=feed_date,
+                limit=limit,
+                device_id=device_id,
+            )
+            if not items:
+                click.echo(f"No feed items found for {feed_date}.")
+                return 0
+
+            for it in items:
+                if json_output:
+                    click.echo(json.dumps(it))
+                else:
+                    item_id = it.get("feedId", "")
+                    created = it.get("utcCreatedDate", "")
+                    c_id = it.get("deviceId", "")
+                    harlem = it.get("harlem", [])
+                    caption = harlem[0].get("shortCaption") if harlem and isinstance(harlem[0], dict) else None
+                    click.echo(f"[{created}] Device: {c_id} FeedID: {item_id}")
+                    if caption:
+                        click.echo(f"  Caption: {caption}")
+            return 0
+        finally:
+            await arlo.stop(logout=False)
+
+    run_async_cli(cli_ctx, _run())
+
+
+@feed.command("captions")
+@click.option("-c", "--camera", "camera_target", default=None, help="Filter by camera name or device ID")
+@click.option("--days", type=int, default=1, help="Number of days back to search")
+@click.option("-f", "--follow", is_flag=True, default=False, help="Follow live recordings and stream caption updates")
+@click.option("--json", "json_output", is_flag=True, default=False, help="Display as JSON")
+@click.pass_obj
+def feed_captions_cmd(
+    cli_ctx: CLIContext,
+    camera_target: str | None,
+    days: int,
+    follow: bool,
+    json_output: bool,
+) -> None:
+    """Show event captions and recognition for recent recordings."""
+    import json
+
+    d_from, d_to = _resolve_date_range(days, None, None, None)
+
+    async def _run() -> int:
+        if follow:
+            sys.stderr.write("Connecting to Arlo and watching for new recordings...\n")
+            arlo = await create_pyarlo(cli_ctx.config, wait_for_setup=True, start_background=True)
+            stop_event = asyncio.Event()
+
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, stop_event.set)
+                except (NotImplementedError, RuntimeError):
+                    pass
+
+            arlo.feed.enable_captions(True)
+
+            cameras_to_watch = arlo.cameras
+            if camera_target:
+                cameras_to_watch = [
+                    c for c in arlo.cameras
+                    if camera_target.lower() in (c.name.lower(), c.device_id.lower())
+                ]
+                if not cameras_to_watch:
+                    click.echo(f"Camera '{camera_target}' not found.", err=True)
+                    await arlo.stop(logout=False)
+                    return 1
+
+            initial_created: dict[str, str] = {
+                cam.device_id: str(cam.attribute(LAST_VIDEO_CREATED_KEY) or "")
+                for cam in cameras_to_watch
+            }
+            recording_times: dict[tuple[str, str], float] = {}
+
+            def _on_new_recording(cam: Any, attr: str, created: Any) -> None:
+                created_str = str(created)
+                if created_str == initial_created.get(cam.device_id):
+                    return
+                if len(recording_times) > 50:
+                    cutoff = time.monotonic() - 600
+                    for k, t in list(recording_times.items()):
+                        if t < cutoff:
+                            recording_times.pop(k, None)
+                recording_times[(cam.device_id, created_str)] = time.monotonic()
+                now_str = datetime.datetime.now().strftime("%H:%M:%S")
+                if json_output:
+                    click.echo(json.dumps({
+                        "event": "recording_detected",
+                        "camera": cam.name,
+                        "camera_id": cam.device_id,
+                        "created_at": created,
+                        "timestamp": now_str,
+                    }))
+                else:
+                    click.echo(f"[{now_str}] [{cam.name}] New recording detected (id: {created})")
+
+            def _on_caption_update(cam: Any, attr: str, data: Any) -> None:
+                now_str = datetime.datetime.now().strftime("%H:%M:%S")
+                created_val = data.get("created")
+                created_str = str(created_val) if created_val is not None else ""
+                start_mono = recording_times.get((cam.device_id, created_str), time.monotonic())
+                elapsed = int(time.monotonic() - start_mono)
+                cap = data.get("caption")
+                people = data.get("people", [])
+                vehicles = data.get("vehicles", [])
+                is_update = data.get("update", False)
+                prefix = "Update" if is_update else "Caption"
+
+                if json_output:
+                    click.echo(json.dumps({
+                        "event": "caption_update",
+                        "camera": cam.name,
+                        "camera_id": cam.device_id,
+                        "created_at": created_val,
+                        "caption": cap,
+                        "people": people,
+                        "vehicles": vehicles,
+                        "update": is_update,
+                        "elapsed_s": elapsed,
+                        "timestamp": now_str,
+                    }))
+                else:
+                    parts = []
+                    if cap:
+                        parts.append(f'{prefix}: "{cap}"')
+                    if people:
+                        parts.append(f'People: {", ".join(people)}')
+                    if vehicles:
+                        parts.append(f'Vehicles: {", ".join(vehicles)}')
+                    desc = " | ".join(parts) if parts else "(no caption or recognized labels)"
+                    click.echo(f"[{now_str}] [{cam.name}] {desc} (+{elapsed}s)")
+
+            for cam in cameras_to_watch:
+                cam.add_attr_callback(LAST_VIDEO_CREATED_KEY, _on_new_recording)
+                cam.add_attr_callback(CAPTION_UPDATE_KEY, _on_caption_update)
+
+            sys.stderr.write(f"Monitoring captions for {len(cameras_to_watch)} camera(s). Press Ctrl+C to exit.\n")
+            try:
+                await stop_event.wait()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                sys.stderr.write("\nDisconnecting...\n")
+                await arlo.stop(logout=False)
+            return 0
+
+        use_cache = not cli_ctx.ignore_cache
+        arlo = await create_pyarlo(
+            cli_ctx.config,
+            wait_for_setup=False,
+            start_background=False,
+            refresh_devices=not use_cache,
+        )
+        try:
+            videos, _, _ = await arlo.ml._sync_library(d_from, d_to, [])
+            if not videos:
+                click.echo(f"No recordings found between {d_from} and {d_to}.")
+                return 0
+
+            if camera_target:
+                videos = [
+                    v for v in videos
+                    if camera_target.lower() in (
+                        getattr(v.camera, "name", "").lower(),
+                        getattr(v.camera, "device_id", "").lower(),
+                    )
+                ]
+
+            if not videos:
+                click.echo(f"No matching recordings found between {d_from} and {d_to}.")
+                return 0
+
+            await arlo.feed.enrich_videos(videos)
+
+            for v in videos:
+                v_cam = getattr(v, "camera", None)
+                cam_name = getattr(v_cam, "name", "unknown")
+                cam_id = getattr(v_cam, "device_id", "unknown")
+                dt = getattr(v, "datetime", None)
+                dt_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else "unknown"
+
+                caption = getattr(v, "caption", None)
+                people = getattr(v, "recognized_people", [])
+                vehicles = getattr(v, "recognized_vehicles", [])
+
+                if json_output:
+                    res = {
+                        "camera": cam_name,
+                        "camera_id": cam_id,
+                        "timestamp": dt_str,
+                        "created_at": v.created_at,
+                        "caption": caption,
+                        "recognized_people": people,
+                        "recognized_vehicles": vehicles,
+                    }
+                    click.echo(json.dumps(res))
+                else:
+                    click.echo(f"[{dt_str}] {cam_name}")
+                    if caption:
+                        click.echo(f"  Caption:  {caption}")
+                    if people:
+                        click.echo(f"  People:   {', '.join(people)}")
+                    if vehicles:
+                        click.echo(f"  Vehicles: {', '.join(vehicles)}")
+                    if not caption and not people and not vehicles:
+                        click.echo("  (no caption or recognized labels)")
+            return 0
+        finally:
+            await arlo.stop(logout=False)
+
+    run_async_cli(cli_ctx, _run())
 
 
 # -------------------------------------------------------------------------

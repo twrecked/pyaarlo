@@ -19,11 +19,18 @@ from .common import (
 from .targets import parse_targets, match_device
 
 
+def _json_default(value: Any) -> str:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes len={len(value)}>"
+    raise TypeError(f"Cannot serialize {type(value).__name__}")
+
+
 @click.command()
 @click.option("--filter-device", default=None, help="Comma-separated device names or IDs to monitor")
 @click.option("--filter-event", default=None, help="Comma-separated event/attribute names to monitor")
 @click.option("--exclude-event", default=None, help="Comma-separated event/attribute names to ignore")
 @click.option("--compact", is_flag=True, default=False, help="Print events in single-line compact format")
+@click.option("--captions", is_flag=True, default=False, help="Enable automatic event captions")
 @click.option("-l", "--length", "--max-length", "max_length", type=int, default=None, help="Maximum value length (defaults to 80 in --compact mode, 0 for unlimited)")
 @click.option("--sse", is_flag=True, default=False, help="Shortcut for --backend sse")
 @click.option("--json", "json_output", is_flag=True, default=False, help="Print events as JSON lines")
@@ -34,6 +41,7 @@ def cli(
     filter_event: str | None,
     exclude_event: str | None,
     compact: bool,
+    captions: bool,
     max_length: int | None,
     sse: bool,
     json_output: bool,
@@ -73,6 +81,8 @@ def cli(
     async def _monitor() -> int:
         sys.stderr.write("Connecting to Arlo event stream...\n")
         arlo = await create_pyarlo(cli_ctx.config, wait_for_setup=True, start_background=True)
+        if captions:
+            arlo.feed.enable_captions(True)
 
         stop_event = asyncio.Event()
 
@@ -106,21 +116,21 @@ def cli(
             now_iso = datetime.datetime.now().isoformat(timespec="seconds")
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-            formatted_val = _truncate_val(value)
-
             if json_output:
+                if max_length is not None and not isinstance(value, (bytes, bytearray, memoryview)):
+                    value = _truncate_val(value)
                 payload = {
                     "timestamp": now_iso,
                     "device": dev_name,
                     "device_id": dev_id,
                     "attribute": attr,
-                    "value": formatted_val if max_length is not None else value,
+                    "value": value,
                 }
-                sys.stdout.write(json.dumps(payload) + "\n")
+                sys.stdout.write(json.dumps(payload, default=_json_default) + "\n")
             elif compact:
-                sys.stdout.write(f"{now_str} {dev_name} {attr}={formatted_val}\n")
+                sys.stdout.write(f"{now_str} {dev_name} {attr}={_truncate_val(value)}\n")
             else:
-                sys.stdout.write(f"[{now_str}] [{dev_name}] {attr}: {formatted_val}\n")
+                sys.stdout.write(f"[{now_str}] [{dev_name}] {attr}: {_truncate_val(value)}\n")
             sys.stdout.flush()
 
         def _on_attr_change(device: Any, attr: str, value: Any) -> None:
@@ -147,7 +157,8 @@ def cli(
                 return
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             if json_output:
-                sys.stdout.write(json.dumps({"timestamp": now_str, "resource": resource, "event": event}) + "\n")
+                payload = {"timestamp": now_str, "resource": resource, "event": event}
+                sys.stdout.write(json.dumps(payload, default=_json_default) + "\n")
             else:
                 sys.stdout.write(f"[{now_str}] RAW {resource}: {event}\n")
             sys.stdout.flush()
