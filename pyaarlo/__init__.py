@@ -216,7 +216,7 @@ class PyArlo:
         ## Fill out the object store.
         # The lists are created empty but we need to add in the media library.
         self._objs.ml = ArloMediaLibrary(self._core, self._objs)
-        self._objs.feed = ArloFeed(self._core, self._objs)
+        self._objs.feed = ArloFeed(self._core, self._objs, self._refresh_smart_features)
 
         # Slow piece.
         # Get locations for multi location sites.
@@ -230,8 +230,6 @@ class PyArlo:
         # Build Arlo objects.
         await self._refresh_devices()
         await self._refresh_capabilities()
-        if self._core.cfg.event_captions:
-            await self._refresh_smart_features()
         self._build_objects()
 
         if self._core.cfg.event_captions:
@@ -1075,7 +1073,6 @@ class PyArlo:
     def vdebug(self, msg: str) -> None:
         if self._core.log is not None:
             self._core.log.vdebug(msg)
-
 
 
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, TYPE_CHECKING
@@ -17,7 +19,6 @@ from .constant import (
     LAST_VIDEO_CREATED_KEY,
     LAST_VIDEO_PEOPLE_KEY,
     LAST_VIDEO_VEHICLES_KEY,
-    SMART_FEATURES_KEY,
 )
 
 if TYPE_CHECKING:
@@ -27,7 +28,10 @@ if TYPE_CHECKING:
     from .objects import ArloObjects
 
 
-RECHECK_DELAYS = (5, 10, 20, 40, 90)
+PUSH_GRACE_SECONDS = 15
+RECHECK_DELAYS = (20, 40, 90)
+PageKey = tuple[str, str, str, str]
+Page = dict[str, dict[str, Any]]
 LABELS_MAX_AGE = timedelta(hours=1)
 LABELS_RETRY_AGE = timedelta(minutes=5)
 FEED_NAMED_CATEGORIES = ("Person", "Vehicle")
@@ -151,7 +155,7 @@ def _parse_caption(item: dict[str, Any] | None) -> str | None:
 def _parse_categories(item: dict[str, Any] | None) -> list[str]:
     if not item:
         return []
-    cats = item.get("objCategories")
+    cats = item.get("objCategories") or item.get("objCategory")
     if isinstance(cats, list):
         return [str(c) for c in cats]
     if isinstance(cats, str) and cats:
@@ -203,28 +207,33 @@ class ArloFeedItem:
 
     @property
     def is_complete(self) -> bool:
-        if not self.caption:
-            return False
-        if not self.can_be_named:
-            return True
-        return bool(self.identifications or self.people or self.vehicles)
+        """A caption is final even when the subject is unknown."""
+        return bool(self.caption)
 
 
 class ArloFeed:
     """Arlo Feed subsystem: Feed API, label caching, caption retrieval and callbacks."""
 
-    def __init__(self, core: ArloCore, objs: ArloObjects) -> None:
+    def __init__(
+        self, core: ArloCore, objs: ArloObjects,
+        refresh_features: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._core = core
         self._objs = objs
+        self._refresh_features = refresh_features
+        self._pages: dict[PageKey, tuple[float, Page]] = {}
+        self._pending: dict[PageKey, asyncio.Task[Page]] = {}
         self._enabled = False
         self._started = datetime.now(timezone.utc)
         self._camera_locations: dict[str, str] = {}
         self._labels_cache: dict[str, tuple[dict[str, tuple[str, str]], datetime]] = {}
         self._preferences_cache: dict[tuple[str, str], tuple[dict[str, tuple[str, str]], datetime]] = {}
         self._labels_lock = asyncio.Lock()
-        self._active_lookups: set[tuple[str, Any]] = set()
+        self._preferences_lock = asyncio.Lock()
         self._latest_recording: dict[str, datetime] = {}
         self._captions: dict[str, ArloFeedItem] = {}
+        self._recent: dict[tuple[str, str], ArloFeedItem] = {}
+        self._listening = False
         self._watched_cameras: set[str] = set()
         self._unauthorized_labels: set[str] = set()
         self._active_jobs: dict[tuple[str, str], str] = {}
@@ -240,21 +249,22 @@ class ArloFeed:
         turned_off = not enabled and self._enabled
         self._enabled = enabled
         if turned_on:
+            if not self._listening:
+                self._core.be.add_any_listener(self._on_feed_notification)
+                self._listening = True
             self.watch_cameras()
             self._core.tasks.run_now(self._initial_captions_setup)
         elif turned_off:
             for job_id in list(self._active_jobs.values()):
                 self._core.tasks.cancel(job_id)
             self._active_jobs.clear()
-            self._active_lookups.clear()
+            self._recent.clear()
 
     async def _initial_captions_setup(self) -> None:
-        try:
-            features = await self._core.be.smart_features()
-            if features:
-                self._core.st.set(["ARLO", SMART_FEATURES_KEY], features, prefix="aarlo")
-        except Exception as e:
-            self._core.log.debug(f"feed: initial smart features fetch failed: {e}")
+        if self._refresh_features:
+            await self._refresh_features()
+        if not self._enabled:
+            return
 
         # Perform initial single lookup for current last recording of each camera
         for camera in self._objs.cameras:
@@ -405,17 +415,21 @@ class ArloFeed:
 
     async def _feed_get(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return data dict of a Feed GET or raise FeedMetadataError."""
-        response = await self._core.be.get(path, params, raw=True)
+        status, response = await self._core.be.get_with_status(path, params, raw=True)
+        if status != 200:
+            raise FeedMetadataError("Arlo Feed GET failed", http_status=status)
         if isinstance(response, dict):
             refusal = _feed_refusal(response)
             if refusal is not None:
                 raise FeedMetadataError(
-                    "Arlo Feed request refused: {}".format(refusal), response_type="dict"
+                    f"Arlo Feed request refused: {refusal}", http_status=status, response_type="dict"
                 )
             data = response.get("data")
             if isinstance(data, dict):
                 return data
-        raise FeedMetadataError("Arlo Feed request failed", response_type=type(response).__name__)
+        raise FeedMetadataError(
+            "Arlo Feed request failed", http_status=status, response_type=type(response).__name__
+        )
 
     async def item(self, owner_id: str, location_id: str, feed_id: str) -> dict[str, Any] | None:
         """Return one Feed item by feedId, or None if Arlo has no such item."""
@@ -442,22 +456,20 @@ class ArloFeed:
     ) -> dict[str, tuple[str, str]]:
         """Return cached or refreshed label_id -> (group, name) mapping from Feed preferences."""
         cache_key = (owner_id, location_id)
-        now = datetime.now(timezone.utc)
-        cached = self._preferences_cache.get(cache_key)
-        if not force and cached is not None:
-            names, read_at = cached
-            if (now - read_at) <= LABELS_MAX_AGE:
-                return names
+        async with self._preferences_lock:
+            cached = self._preferences_cache.get(cache_key)
+            if not force and cached and datetime.now(timezone.utc) < cached[1]:
+                return cached[0]
 
-        try:
-            raw = await self.feed_preference(owner_id, location_id)
-            names = _parse_preferences(raw)
-            self._preferences_cache[cache_key] = (names, now)
+            try:
+                names = _parse_preferences(await self.feed_preference(owner_id, location_id))
+                ttl = LABELS_MAX_AGE
+            except FeedMetadataError as err:
+                self._core.log.debug(f"feed: unable to fetch preferences: {err}")
+                names = cached[0] if cached else {}
+                ttl = LABELS_RETRY_AGE
+            self._preferences_cache[cache_key] = (names, datetime.now(timezone.utc) + ttl)
             return names
-        except FeedMetadataError as err:
-            self._core.log.debug(f"feed: unable to fetch preferences for {owner_id}/{location_id}: {err}")
-            self._preferences_cache[cache_key] = ({}, now)
-            return {}
 
     async def get_labels_map(
         self, owner_id: str, unknown_ids: list[str] | None = None, force: bool = False
@@ -547,6 +559,33 @@ class ArloFeed:
             raw=item_dict,
         )
 
+    async def _load_page(self, key: PageKey) -> Page:
+        owner, location, device, day = key
+        items = await self.items(owner, location, day, device_id=device)
+        page = {str(it["utcCreatedDate"]): it for it in items if "utcCreatedDate" in it}
+        # Misses expire with the page; never mark a video permanently empty.
+        ttl = 15 if day in _feed_days(datetime.now(timezone.utc)) else 900
+        if len(self._pages) >= 128 and key not in self._pages:
+            del self._pages[next(iter(self._pages))]
+        self._pages[key] = time.monotonic() + ttl, page
+        return page
+
+    def _page_done(self, key: PageKey, task: asyncio.Task[Page]) -> None:
+        self._pending.pop(key, None)
+        if not task.cancelled():
+            task.exception()  # The last waiting WebSocket may have disconnected.
+
+    async def _page(self, key: PageKey, *, fresh: bool = False) -> Page:
+        pending = self._pending.get(key)
+        if pending is None:
+            cached = self._pages.get(key)
+            if not fresh and cached and cached[0] > time.monotonic():
+                return cached[1]
+            pending = asyncio.create_task(self._load_page(key))
+            self._pending[key] = pending
+            pending.add_done_callback(lambda task: self._page_done(key, task))
+        return await asyncio.shield(pending)
+
     async def enrich_videos(self, videos: list[ArloVideo]) -> None:
         """Enrich a list of ArloVideo objects with captions and recognition labels."""
         if not videos:
@@ -557,6 +596,12 @@ class ArloFeed:
         for v in videos:
             cam = getattr(v, "camera", None)
             if not cam or not v.created_at:
+                continue
+            key = (cam.device_id, str(v.created_at))
+            recent = self._recent.get(key)
+            if recent:
+                self._apply_video(v, recent)
+            if key in self._active_jobs or (recent and self._complete(cam, recent)):
                 continue
             has_feed_features = (
                 getattr(cam, "has_ai_captions", True)
@@ -570,9 +615,7 @@ class ArloFeed:
             for day in _feed_days(dt):
                 grouped.setdefault((cam.device_id, day), []).append(v)
 
-        # Cache feed items per (device_id, day, location_id)
-        feed_cache: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
-
+        matched: set[int] = set()
         for (device_id, day), vids in grouped.items():
             cam = vids[0].camera
             owner_id: str = str(
@@ -582,51 +625,35 @@ class ArloFeed:
                 or ""
             )
             known_loc = self._camera_locations.get(device_id)
-            candidate_locations = (
-                [known_loc]
-                if known_loc
-                else [loc.device_id for loc in self._objs.locations]
-            )
+            candidate_locations = [loc.device_id for loc in self._objs.locations]
+            if known_loc:
+                candidate_locations = [known_loc] + [loc for loc in candidate_locations if loc != known_loc]
             if not candidate_locations:
                 loc_id = getattr(cam, "location_id", "")
                 if loc_id:
                     candidate_locations = [str(loc_id)]
 
             for loc_id in candidate_locations:
-                cache_key = (device_id, day, loc_id)
-                if cache_key not in feed_cache:
-                    try:
-                        items = await self.items(
-                            owner_id=owner_id,
-                            location_id=loc_id,
-                            from_date=day,
-                            device_id=device_id,
-                        )
-                        feed_cache[cache_key] = {
-                            str(it.get("utcCreatedDate")): it for it in items if "utcCreatedDate" in it
-                        }
-                    except FeedMetadataError:
-                        feed_cache[cache_key] = {}
-
-                item_map = feed_cache[cache_key]
-                found_any = False
+                if not self._core.be.feed_available:
+                    return
+                if all(v.caption is not None or id(v) in matched for v in vids):
+                    break
+                try:
+                    item_map = await self._page((owner_id, loc_id, device_id, day))
+                except FeedMetadataError as err:
+                    if err.http_status in (429, 503):
+                        return
+                    continue
                 for v in vids:
-                    if getattr(v, "caption", None) is not None:
+                    if v.caption is not None or id(v) in matched:
                         continue
                     raw_item = item_map.get(str(v.created_at))
                     if raw_item:
-                        found_any = True
                         feed_item = await self.build_feed_item(owner_id, raw_item, location_id=loc_id)
-                        if feed_item:
-                            v.caption = feed_item.caption
-                            v.recognized_people = feed_item.people
-                            v.recognized_vehicles = feed_item.vehicles
-                            v.feed_id = feed_item.feed_id
-                    else:
-                        v.caption = ""
-                if found_any:
-                    self._camera_locations[device_id] = loc_id
-                    break
+                        if feed_item and v.caption is None:
+                            matched.add(id(v))
+                            self._camera_locations[device_id] = loc_id
+                            self._apply_video(v, feed_item)
 
     def attributes(self, camera: ArloCamera, created: Any) -> dict[str, Any]:
         """Return caption attributes dict for a camera's recording."""
@@ -640,6 +667,69 @@ class ArloFeed:
             "recognized_people": item.people if item else None,
             "recognized_vehicles": item.vehicles if item else None,
         }
+
+    async def _on_feed_notification(self, resource: str, event: dict[str, Any]) -> None:
+        """Consume both the initial recognition and subsequent caption packets."""
+        if not self._enabled or resource != "feedNotification":
+            return
+        device = event.get("deviceId")
+        created = event.get("utcCreatedDate")
+        start = _recording_start(created)
+        if start is None or start < self._started:
+            return
+        camera = next((c for c in self._objs.cameras if c.device_id == device), None)
+        if camera is None or not (camera.has_ai_captions or camera.has_recognition):
+            return
+        location = event.get("locationId")
+        if isinstance(location, str) and location:
+            self._camera_locations[camera.device_id] = location
+        owner = camera.owner_id or event.get("ownerId") or camera.user_id
+        item = await self.build_feed_item(owner, event, self._camera_locations.get(camera.device_id))
+        if not self._enabled or item is None:
+            return
+        item = self._accept(camera, item, new=True)
+        if self._complete(camera, item):
+            job = self._active_jobs.pop((camera.device_id, str(created)), None)
+            if job is not None:
+                self._core.tasks.cancel(job)
+        else:
+            self._start_lookup(camera, created, start, new=True)
+
+    @staticmethod
+    def _complete(camera: ArloCamera, item: ArloFeedItem) -> bool:
+        if item.is_complete:
+            return True
+        if camera.has_ai_captions:
+            return False
+        if item.identifications or item.people or item.vehicles:
+            return True
+        if not item.categories:
+            return not camera.has_recognition
+        return not (
+            ("Vehicle" in item.categories and camera.has_vehicle_recognition)
+            or ("Person" in item.categories and camera.has_face_recognition)
+        )
+
+    def _accept(self, camera: ArloCamera, item: ArloFeedItem, new: bool) -> ArloFeedItem:
+        """Merge partial updates and emit only newly available information."""
+        key = (camera.device_id, str(item.created_at))
+        previous = self._recent.get(key)
+        if previous:
+            if previous.feed_id and item.feed_id and previous.feed_id != item.feed_id:
+                return previous
+            item.feed_id = item.feed_id or previous.feed_id
+            item.caption = item.caption or previous.caption
+            item.people = item.people or previous.people
+            item.vehicles = item.vehicles or previous.vehicles
+            item.identifications = item.identifications or previous.identifications
+            item.categories = item.categories or previous.categories
+        elif len(self._recent) >= 128:
+            del self._recent[next(iter(self._recent))]
+        self._recent[key] = item
+        before = (previous.caption, previous.people, previous.vehicles) if previous else (None, [], [])
+        if before != (item.caption, item.people, item.vehicles):
+            self._publish(camera, item, fire=new, update=any(before))
+        return item
 
     def _on_camera_new_recording(self, camera: ArloCamera, _attr: str, created: Any) -> None:
         """Callback from ArloCamera when LAST_VIDEO_CREATED_KEY changes."""
@@ -661,25 +751,33 @@ class ArloFeed:
 
         # New means recorded after pyaarlo started and strictly newer than previous
         new = start >= self._started and (previous is None or start > previous)
+        # A push can precede the Library update. Restore it after the camera
+        # has cleared the old recording's attributes, without firing twice.
+        if (camera.device_id, str(created)) in self._recent:
+            self._core.tasks.run_now(self._restore_recording, camera=camera, created=created)
+            return
         self._start_lookup(camera, created, start, new=new)
+
+    async def _restore_recording(self, camera: ArloCamera, created: Any) -> None:
+        item = self._recent.get((camera.device_id, str(created)))
+        if self._enabled and item:
+            self._publish(camera, item, fire=False, update=False)
 
     def _start_lookup(
         self, camera: ArloCamera, created: Any, start: datetime, new: bool
     ) -> None:
         """Schedule lookup task for a recording if not already active."""
         key = (camera.device_id, str(created))
-        if key not in self._active_lookups:
-            self._active_lookups.add(key)
-            job_id = self._core.tasks.run_now(
+        if key not in self._active_jobs:
+            self._active_jobs[key] = self._core.tasks.run_now(
                 self._run_lookup, camera=camera, created=created, start=start, new=new
             )
-            if job_id:
-                self._active_jobs[key] = job_id
 
     async def _run_lookup(
         self, camera: ArloCamera, created: Any, start: datetime, new: bool
     ) -> None:
         key = (camera.device_id, str(created))
+        job = self._active_jobs.get(key)
         try:
             await self._follow_recording(camera, created, start, new)
         except FeedMetadataError as err:
@@ -690,8 +788,8 @@ class ArloFeed:
         else:
             self._set_failing(False)
         finally:
-            self._active_jobs.pop(key, None)
-            self._active_lookups.discard(key)
+            if self._active_jobs.get(key) == job:
+                self._active_jobs.pop(key, None)
 
     async def _follow_recording(
         self, camera: ArloCamera, created: Any, start: datetime, new: bool
@@ -699,14 +797,18 @@ class ArloFeed:
         """Follow a recording's Feed item across retry delays."""
         owner = getattr(camera, "owner_id", None) or getattr(camera, "user_id", None) or ""
         item_dict: dict[str, Any] | None = None
-        last_published: ArloFeedItem | None = None
-
-        delays = (0, *RECHECK_DELAYS) if new else (0,)
-        for look, delay in enumerate(delays, 1):
+        key = (camera.device_id, str(created))
+        delays = (PUSH_GRACE_SECONDS, *RECHECK_DELAYS) if new else (0,)
+        for delay in delays:
             if delay > 0:
                 await asyncio.sleep(delay)
-            if not self._enabled:
+            if not self._enabled or not self._core.be.feed_available:
                 return
+            recent = self._recent.get(key)
+            if recent:
+                if self._complete(camera, recent):
+                    return
+                item_dict = recent.raw
 
             item_dict = await self._find_recording_item(camera, created, start, owner, item_dict)
             loc_id = self._camera_locations.get(camera.device_id)
@@ -714,37 +816,10 @@ class ArloFeed:
             if not self._enabled:
                 return
 
-            if feed_item is not None:
-                changed = (
-                    last_published is None
-                    or feed_item.caption != last_published.caption
-                    or feed_item.people != last_published.people
-                    or feed_item.vehicles != last_published.vehicles
-                ) and bool(feed_item.caption or feed_item.people or feed_item.vehicles)
-
-                self._publish(
-                    camera,
-                    feed_item,
-                    fire=changed and new,
-                    update=last_published is not None,
-                )
-                if changed:
-                    last_published = feed_item
-                    self._core.log.debug(
-                        f"feed: {camera.name} caption_len={len(feed_item.caption or '')} "
-                        f"people_count={len(feed_item.people)} vehicles_count={len(feed_item.vehicles)} (look {look})"
-                    )
-
-                wants_caption = getattr(camera, "has_ai_captions", True)
-                wants_names = getattr(camera, "has_recognition", True) and feed_item.can_be_named
-
-                complete = True
-                if wants_caption and not feed_item.caption:
-                    complete = False
-                if wants_names and not (feed_item.identifications or feed_item.people or feed_item.vehicles):
-                    complete = False
-
-                if complete and (feed_item.caption or feed_item.people or feed_item.vehicles or not feed_item.can_be_named):
+            if feed_item:
+                merged = self._accept(camera, feed_item, new)
+                # A recognition-only camera may never identify an unfamiliar subject.
+                if not camera.has_ai_captions or self._complete(camera, merged):
                     return
 
         if item_dict is None:
@@ -783,19 +858,28 @@ class ArloFeed:
         answered = False
         for location, day in itertools.product(locations, _feed_days(start)):
             try:
-                items = await self.items(owner, location, day, device_id=device_id)
+                page = await self._page((owner, location, device_id, day), fresh=True)
             except FeedMetadataError as err:
+                if err.http_status in (429, 503):
+                    raise
                 error = err
                 continue
             answered = True
-            for candidate in items:
-                if str(candidate.get("utcCreatedDate")) == str(created):
-                    self._camera_locations[device_id] = location
-                    return candidate
+            candidate = page.get(str(created))
+            if candidate:
+                self._camera_locations[device_id] = location
+                return candidate
 
         if error is not None and not answered:
             raise error
         return None
+
+    @staticmethod
+    def _apply_video(video: ArloVideo, item: ArloFeedItem) -> None:
+        video.caption = item.caption
+        video.recognized_people = item.people
+        video.recognized_vehicles = item.vehicles
+        video.feed_id = item.feed_id
 
     def _publish(
         self, camera: ArloCamera, feed_item: ArloFeedItem, fire: bool, update: bool
@@ -818,10 +902,7 @@ class ArloFeed:
                     str(v.created_at) == str(feed_item.created_at)
                     and getattr(v.camera, "device_id", None) == camera.device_id
                 ):
-                    v.caption = feed_item.caption
-                    v.recognized_people = feed_item.people
-                    v.recognized_vehicles = feed_item.vehicles
-                    v.feed_id = feed_item.feed_id
+                    self._apply_video(v, feed_item)
                     video = v
                     break
 
