@@ -19,6 +19,12 @@ from .common import (
 from .targets import parse_targets, match_device
 
 
+def _json_default(value: Any) -> str:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes len={len(value)}>"
+    raise TypeError(f"Cannot serialize {type(value).__name__}")
+
+
 @click.command()
 @click.option("--filter-device", default=None, help="Comma-separated device names or IDs to monitor")
 @click.option("--filter-event", default=None, help="Comma-separated event/attribute names to monitor")
@@ -110,21 +116,21 @@ def cli(
             now_iso = datetime.datetime.now().isoformat(timespec="seconds")
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-            formatted_val = _truncate_val(value)
-
             if json_output:
+                if max_length is not None and not isinstance(value, (bytes, bytearray, memoryview)):
+                    value = _truncate_val(value)
                 payload = {
                     "timestamp": now_iso,
                     "device": dev_name,
                     "device_id": dev_id,
                     "attribute": attr,
-                    "value": formatted_val if max_length is not None else value,
+                    "value": value,
                 }
-                sys.stdout.write(json.dumps(payload) + "\n")
+                sys.stdout.write(json.dumps(payload, default=_json_default) + "\n")
             elif compact:
-                sys.stdout.write(f"{now_str} {dev_name} {attr}={formatted_val}\n")
+                sys.stdout.write(f"{now_str} {dev_name} {attr}={_truncate_val(value)}\n")
             else:
-                sys.stdout.write(f"[{now_str}] [{dev_name}] {attr}: {formatted_val}\n")
+                sys.stdout.write(f"[{now_str}] [{dev_name}] {attr}: {_truncate_val(value)}\n")
             sys.stdout.flush()
 
         def _on_attr_change(device: Any, attr: str, value: Any) -> None:
@@ -151,7 +157,8 @@ def cli(
                 return
             now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             if json_output:
-                sys.stdout.write(json.dumps({"timestamp": now_str, "resource": resource, "event": event}) + "\n")
+                payload = {"timestamp": now_str, "resource": resource, "event": event}
+                sys.stdout.write(json.dumps(payload, default=_json_default) + "\n")
             else:
                 sys.stdout.write(f"[{now_str}] RAW {resource}: {event}\n")
             sys.stdout.flush()

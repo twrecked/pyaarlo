@@ -553,6 +553,34 @@ def test_pyaarlo_light_cli():
         mock_light.turn_on.assert_called_once()
 
 
+def test_monitor_json_binary_attributes_and_raw_packets():
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    camera = MagicMock(device_id="camera1")
+    camera.name = "Door"
+    arlo = MagicMock(cameras=[camera], stop=AsyncMock())
+
+    async def send_events():
+        callback = camera.add_attr_callback.call_args.args[1]
+        callback(camera, "presignedLastImageData", b"jpeg")
+        callback(camera, "motionDetected", True)
+        raw = arlo._core.be.add_any_listener.call_args.args[0]
+        raw("test", {"data": [bytearray(b"image"), 42]})
+
+    with (
+        patch("pyaarlo.cli.monitor_cmd.create_pyarlo", return_value=arlo),
+        patch("asyncio.Event.wait", side_effect=send_events),
+        patch("pyaarlo.cli.common.load_config", return_value={}),
+    ):
+        result = CliRunner().invoke(monitor_cli, ["--raw", "--json"])
+    assert result.exit_code == 0, result.exception
+    image, motion, packet = map(json.loads, result.stdout.splitlines())
+    assert image["value"] == "<bytes len=4>"
+    assert motion["value"] is True
+    assert packet["event"]["data"] == ["<bytes len=5>", 42]
+
+
 def test_monitor_and_utils_hass_option(tmp_path):
     import json
     from unittest.mock import AsyncMock, MagicMock
