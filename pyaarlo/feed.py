@@ -496,7 +496,7 @@ class ArloFeed:
             except FeedMetadataError as err:
                 if "not authorized" in str(err).lower() or err.http_status in (401, 403):
                     self._unauthorized_labels.add(owner_id)
-                    self._core.log.warning(
+                    self._core.log.debug(
                         f"feed: account not authorized to read recognition labels for owner {owner_id}"
                     )
                 else:
