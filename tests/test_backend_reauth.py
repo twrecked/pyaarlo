@@ -74,6 +74,85 @@ def session_and_backend():
 
 
 @pytest.mark.asyncio
+async def test_rate_limit_survives_client_recreation_and_expires(monkeypatch):
+    log = FakeLogger()
+    cfg = ArloCfg(log=log, username="cooldown@example.test")
+    first = ArloSession(cfg, log)
+    monkeypatch.setattr(first.auth_limit, "until", 0)
+    monkeypatch.setattr(first.auth_limit, "backoff", 300)
+    first.details.async_connection = AsyncMock()
+    first.details.async_connection.post.return_value = FakeResponse(429, {"Retry-After": "75"})
+    assert await first.request_tuple("/api/auth", "POST", authpost=True) == (429, None)
+    second = ArloSession(cfg, log)
+    assert second.auth_limit.remaining == 75
+    second.details.async_connection = AsyncMock()
+    assert await second.request_tuple("/api/auth", "POST", authpost=True) == (429, None)
+    second.details.async_connection.post.assert_not_awaited()
+    second.auth_limit.until = time.monotonic() - 1
+    second.details.async_connection.post.return_value = FakeResponse(429)
+    await second.request_tuple("/api/auth", "POST", authpost=True)
+    assert second.auth_limit.remaining == 600
+
+
+@pytest.mark.asyncio
+async def test_feed_rate_limit_does_not_block_other_requests(session_and_backend):
+    session, backend = session_and_backend
+    backend._logged_in = True
+    conn = SequentialSession([FakeResponse(429), FakeResponse(200, json_data={"ok": True})])
+    session.details.connection = conn
+    for _ in range(2):
+        assert await session.request_tuple("/hmsfeeds/users/test/metadata", "POST") == (429, None)
+    assert not backend.feed_available
+    assert backend.retry_after == 0
+    assert await session.request_tuple("/devices", raw=True) == (200, {"ok": True})
+    assert len(conn.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_login_429_stops_connection_rotation(session_and_backend, monkeypatch):
+    from pyaarlo.core.backend import _AuthState
+
+    session, backend = session_and_backend
+    monkeypatch.setattr(session.auth_limit, "until", 0)
+    monkeypatch.setattr(session.auth_limit, "backoff", 300)
+    backend._log = MagicMock()
+    backend._auth_get_connection = MagicMock(side_effect=[True, False])
+    backend._auth_options = AsyncMock()
+    backend._auth_post = AsyncMock(return_value=(429, None))
+    assert await backend._auth_login() == _AuthState.FAILED
+    assert backend.retry_after == 300
+    backend._auth_get_connection.assert_called_once()
+    assert not await backend._login()
+    backend._auth_post.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_session_setup_rate_limit_closes_connection(session_and_backend, monkeypatch):
+    session, backend = session_and_backend
+    monkeypatch.setattr(session.auth_limit, "until", 0)
+    monkeypatch.setattr(session.auth_limit, "backoff", 300)
+    backend._session_connection = MagicMock(return_value=True)
+    backend._log = MagicMock()
+    backend._last_login_time = time.monotonic()
+    session.details.connection = SequentialSession([FakeResponse(429)])
+    assert not await backend._session_finalize()
+    assert backend.retry_after == 300
+    assert session.details.connection is None
+    assert not await backend._login()
+
+
+@pytest.mark.asyncio
+async def test_disconnected_requests_resume_without_tracebacks(session_and_backend):
+    session, _ = session_and_backend
+    session._log.warnings.clear()
+    for method in ("GET", "POST", "PUT", "OPTIONS"):
+        assert await session.request_tuple("/test", method) == (503, None)
+    assert not session._log.warnings
+    session.details.connection = SequentialSession([FakeResponse(200, json_data={"ok": True})])
+    assert await session.request_tuple("/test", raw=True) == (200, {"ok": True})
+
+
+@pytest.mark.asyncio
 async def test_request_tuple_retries_on_401_after_successful_relogin(session_and_backend):
     session, backend = session_and_backend
     resp_401 = FakeResponse(401, text="Unauthorized")

@@ -1,5 +1,7 @@
 import asyncio
 import inspect
+import math
+import time
 import os
 import pickle
 import pprint
@@ -7,6 +9,8 @@ import re
 import uuid
 import traceback
 
+from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from http.cookiejar import LWPCookieJar
 from typing import Any, Callable
 
@@ -14,6 +18,7 @@ from ...constant import (
     AUTH_UNTRUSTED_ERRORS,
     ORIGIN_HOST,
     REFERER_HOST,
+    SESSION_PATH,
     TRANSID_PREFIX,
 )
 from ...utils import (
@@ -22,6 +27,38 @@ from ...utils import (
 )
 from ..cfg import ArloCfg
 from ..logger import ArloLogger
+
+
+class _Cooldown:
+    def __init__(self) -> None:
+        self.until = 0.0
+        self.backoff = 300
+
+    @property
+    def remaining(self) -> int:
+        return max(0, math.ceil(self.until - time.monotonic()))
+
+    def defer(self, header: str | None) -> int:
+        delay = self.backoff
+        if header and len(header) <= 128:
+            try:
+                seconds = (
+                    int(header) if header.isdecimal()
+                    else math.ceil(parsedate_to_datetime(header).timestamp() - time.time())
+                )
+                if seconds > 0:
+                    delay = min(seconds, 86400)
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        self.until = time.monotonic() + delay
+        self.backoff = min(3600, self.backoff * 2)
+        return delay
+
+
+@lru_cache(maxsize=64)
+def _account_cooldown(host: str, username: str) -> _Cooldown:
+    # HA can recreate the client on each setup attempt.
+    return _Cooldown()
 
 
 class ArloSessionDetails:
@@ -73,6 +110,9 @@ class ArloSession:
         self._save_enabled = cfg.save_session
         self._save_filename = cfg.session_file
         self._save_username = cfg.username
+        self.auth_limit = _account_cooldown(cfg.auth_host, cfg.username)
+        self.feed_limit = _Cooldown()
+        self._counts = {"auth": 0, "feed": 0}
         self._save_info: dict[str, dict[str, str]] | None = None
         self._relogin_handler: Callable[..., Any] | None = None
         self._is_logging_in: bool = False
@@ -474,7 +514,22 @@ class ArloSession:
             self._vdebug("request-headers=\n{}".format(pprint.pformat(headers)))
 
             async with self._lock:
-                if self.details.async_connection:
+                scope = ""
+                if authpost or path == SESSION_PATH:
+                    scope = "auth"
+                elif path.startswith("/hmsfeeds/"):
+                    scope = "feed"
+                limit = self.auth_limit if scope == "auth" else self.feed_limit
+                if scope and limit.remaining:
+                    return 429, None
+                connection = self.details.connection
+                if self.details.async_connection is None and connection is None:
+                    return 503, None
+                if scope:
+                    self._counts[scope] += 1
+                    self._debug(f"requests: {scope} {method} count={self._counts[scope]}")
+                r_or_tuple: Any
+                if self.details.async_connection is not None:
                     if method == "GET":
                         r = await self.details.async_connection.get(
                             url,
@@ -497,17 +552,16 @@ class ArloSession:
                             url, json=params, headers=headers, timeout=timeout, cookies=cookies,
                         )
                     elif method == "OPTIONS":
-                        await self.details.async_connection.options(
+                        r_or_tuple = await self.details.async_connection.options(
                             url, json=params, headers=headers, timeout=timeout
                         )
-                        r_or_tuple = 200, None
                     else:
                         r_or_tuple = 500, None
                 else:
                     # Use run_in_executor to keep cloudscraper (which is blocking) from blocking the event loop
                     def _do_request():
                         if method == "GET":
-                            r = self.details.connection.get(
+                            r = connection.get(
                                 url,
                                 params=params,
                                 headers=headers,
@@ -518,21 +572,29 @@ class ArloSession:
                             if stream is True:
                                 return 200, r
                         elif method == "PUT":
-                            r = self.details.connection.put(
+                            r = connection.put(
                                 url, json=params, headers=headers, timeout=timeout, cookies=cookies,
                             )
                         elif method == "POST":
-                            r = self.details.connection.post(
+                            r = connection.post(
                                 url, json=params, headers=headers, timeout=timeout, cookies=cookies,
                             )
                         elif method == "OPTIONS":
-                            self.details.connection.options(
+                            r = connection.options(
                                 url, json=params, headers=headers, timeout=timeout
                             )
-                            return 200, None
                         return r
 
                     r_or_tuple = await asyncio.get_running_loop().run_in_executor(None, _do_request)
+
+                if scope and getattr(r_or_tuple, "status_code", None) == 429:
+                    delay = limit.defer(r_or_tuple.headers.get("Retry-After"))
+                    self._log.warning(f"{scope}: HTTP 429; retry in {delay}s; requests={self._counts}")
+                    return 429, None
+                if method == "OPTIONS":
+                    return 200, None
+                if scope == "feed" and getattr(r_or_tuple, "status_code", None) == 200:
+                    limit.backoff = 300
 
             if isinstance(r_or_tuple, tuple):
                 return r_or_tuple
@@ -720,5 +782,3 @@ class ArloSession:
         code, body = await self.request_tuple(path=path, method=method, params=params, headers=headers,
                                               stream=stream, raw=raw, timeout=timeout, host=host, authpost=authpost, cookies=cookies, retry_401=retry_401, on_error=on_error)
         return body if code == 200 else None
-
-

@@ -485,6 +485,8 @@ class PyArlo:
     async def _fast_refresh(self):
         self.vdebug("fast refresh")
         self._core.tasks.run_now(self._core.st.save)
+        if not self.is_connected:
+            return
         await self._ping_bases()
 
         # do we need to reload the modes?
@@ -525,6 +527,8 @@ class PyArlo:
             self._core.tasks.run_now(self._refresh_camera_media, wait=False)
 
     async def _slow_refresh(self):
+        if not self.is_connected:
+            return
         self.vdebug("slow refresh")
         self._core.tasks.run_now(self._refresh_capabilities)
         self._core.tasks.run_now(self._refresh_bases, initial=False)
@@ -613,6 +617,11 @@ class PyArlo:
     @property
     def ml(self):
         return self._objs.ml
+
+    @property
+    def retry_after(self) -> int:
+        """Seconds remaining before another authentication attempt is allowed."""
+        return self._core.be.retry_after
 
     @property
     def is_connected(self) -> bool:
